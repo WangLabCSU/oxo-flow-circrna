@@ -3,7 +3,6 @@
 <!-- oxo-flow-badges:start -->
 [![oxo-flow](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/oxo-flow-community/oxo-flow-community.github.io/status/badges/oxo-flow-circrna-rating.json&cacheSeconds=300)](https://oxo-flow-community.github.io/status/)
 [![live](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/oxo-flow-community/oxo-flow-community.github.io/status/badges/oxo-flow-circrna-live.json&cacheSeconds=300)](https://oxo-flow-community.github.io/status/)
-[![upstream](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/oxo-flow-community/oxo-flow-community.github.io/status/badges/oxo-flow-circrna-upstream.json&cacheSeconds=300)](https://oxo-flow-community.github.io/status/)
 <!-- oxo-flow-badges:end -->
 
 circRNA detection pipeline built on [oxo-flow](https://github.com/Traitome/oxo-flow).

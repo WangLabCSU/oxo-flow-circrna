@@ -8,7 +8,7 @@
 
 circRNA detection pipeline built on [oxo-flow](https://github.com/Traitome/oxo-flow).
 
-> ✦ Original — current evidence is in the badges below (see the
+> ✦ Original — current evidence is in the badges above (see the
 > [site audit](https://oxo-flow-community.github.io/about/audits/circrna-2026-08/)).
 > Part of the [oxo-flow-community catalog](https://oxo-flow-community.github.io/).
 

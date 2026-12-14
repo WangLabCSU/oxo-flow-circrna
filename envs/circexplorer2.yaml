@@ -1,12 +1,9 @@
+# Conda-native: the pip-based spec failed on the air-gapped build host (pip unavailable).
 name: circexplorer2
 channels:
   - conda-forge
   - bioconda
-  - defaults
 dependencies:
-  - python=3.7
+  - circexplorer2=2.3.8
   - bwa
   - samtools
-  - pip
-  - pip:
-    - circexplorer2

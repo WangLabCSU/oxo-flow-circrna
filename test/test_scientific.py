@@ -305,21 +305,26 @@ def test_dataset_all_zero_keeps_sample_columns():
                 os.path.join(indir, "%s.aggr.txt" % sample),
                 "\t".join(AGGR_HEADER) + "\n"
             )
-        outdir = os.path.join(td, "out")
-        os.makedirs(outdir)
-        rc, out, err = run_cmd([
-            rscript(), AGG_DATASET_R, indir, outdir, "S1,S2"
-        ])
-        assert rc == 0, err
-        out_path = os.path.join(outdir, "results_circRNA.tsv.gz")
-        with gzip.open(out_path, "rb") as handle:
-            text = handle.read().decode("utf-8")
-        lines = [ln for ln in text.splitlines() if ln.strip()]
-        assert len(lines) == 1, text
-        assert lines[0].split("\t") == [
-            "id", "gene", "strand", "chrom", "startUpBSE", "endDownBSE",
-            "tool", "S1", "S2"
-        ], lines[0]
+        sample_file = os.path.join(td, "samples.txt")
+        write_file(sample_file, "S1\nS2\n")
+
+        for name, arg in [("comma", "S1,S2"), ("file", sample_file)]:
+            outdir = os.path.join(td, "out_" + name)
+            os.makedirs(outdir)
+            rc, out, err = run_cmd([
+                rscript(), AGG_DATASET_R, indir, outdir, arg
+            ])
+            assert rc == 0, name + ": " + err
+            out_path = os.path.join(outdir, "results_circRNA.tsv.gz")
+            assert os.path.exists(out_path), out_path
+            with gzip.open(out_path, "rb") as handle:
+                text = handle.read().decode("utf-8")
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            assert len(lines) == 1, (name, text)
+            assert lines[0].split("\t") == [
+                "id", "gene", "strand", "chrom", "startUpBSE", "endDownBSE",
+                "tool", "S1", "S2"
+            ], (name, lines[0])
 
 
 def test_report_zero_rows_no_na():

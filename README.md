@@ -206,8 +206,10 @@ FASTQ → fastp → [4 callers in parallel] → aggregate → report
            MultiQC
 ```
 
-Callers are independent — aggregation works with 2+ of 4 methods producing BED
-files, and requires calls from at least two distinct methods per locus.
+Callers are independent. All four caller BED files are declared inputs; a
+caller that crashes fails its rule, while a completed zero-call caller emits an
+empty BED. Aggregation requires calls from at least two distinct methods per
+locus.
 
 ## Requirements
 

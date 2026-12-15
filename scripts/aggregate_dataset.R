@@ -43,6 +43,15 @@ if (!is.null(AllSampleList) && nchar(AllSampleList) > 0) {
     }
 }
 
+write_zero_matrix <- function(empty, out_path) {
+    # data.table's compressed fwrite early-returned without a gzip trailer
+    # for nrow == 0 on newer data.table/R builds (e.g. data.table 1.17.0 /
+    # R 4.5.2). Write the header-only TSV through gzfile() instead.
+    con <- gzfile(out_path, open = "w")
+    on.exit(close(con), add = TRUE)
+    writeLines(paste(names(empty), collapse = "\t"), con)
+}
+
 message("Merging results...")
 read_one <- function(f) {
     d <- tryCatch(
@@ -82,7 +91,7 @@ if (nrow(AllData) == 0) {
                 paste(matrix_samples, collapse = ", "))
         for (s in matrix_samples) empty[[s]] <- numeric(0)
     }
-    fwrite(empty, file = out_path, sep = "\t")
+    write_zero_matrix(empty, out_path)
     message("Output: ", out_path)
     message("Total circRNAs: 0")
     quit(save = "no", status = 0)

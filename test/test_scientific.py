@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 COMMON_PY = os.path.join(REPO, "scripts", "common.py")
 AGG_BEDS_R = os.path.join(REPO, "scripts", "aggregate_beds.R")
 AGG_DATASET_R = os.path.join(REPO, "scripts", "aggregate_dataset.R")
+REPORT_R = os.path.join(REPO, "scripts", "generate_report.R")
 GTF = os.path.join(REPO, "test", "fixtures", "reference", "genes.gtf")
 METHODS = ["circexplorer2", "circRNA_finder", "CIRI", "find_circ"]
 AGGR_HEADER = ["chr", "start", "end", "strand", "gene", "tool", "count", "sample"]
@@ -256,6 +257,91 @@ def test_dataset_zero_fills_comma_and_file_samples():
             assert float(row["S2"]) == 0.0, row
 
 
+def test_common_python_bare_path_with_equals():
+    with tempfile.TemporaryDirectory() as td:
+        bed = os.path.join(td, "a=b.bed")
+        write_bed(bed, ["chr1\t100\t200\t+\t1"])
+        rc, out, err = run_cmd([
+            sys.executable, COMMON_PY, "-t", "1", "-d", "0", bed
+        ])
+        assert rc == 0, err
+        assert out.strip() == "chr1\t100\t200", out
+
+        # A METHOD=PATH spec whose path itself contains '=' still labels a method.
+        bed_b = os.path.join(td, "other.bed")
+        write_bed(bed_b, ["chr1\t100\t200\t+\t1"])
+        rc, out, err = run_cmd([
+            sys.executable, COMMON_PY, "-t", "2", "-d", "0",
+            "toolA=" + bed, "toolB=" + bed_b
+        ])
+        assert rc == 0, err
+        assert out.strip() == "chr1\t100\t200", out
+
+
+def test_aggregate_paths_with_spaces():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "My Project", "results")
+        outdir = os.path.join(td, "My Project", "out")
+        os.makedirs(outdir)
+        sample = "S 1"
+        make_aggregate_input(indir, sample, {
+            "circexplorer2": ["chr1\t520\t719\t+\t1"],
+            "find_circ": ["chr1\t520\t719\t+\t1"],
+        })
+        rc, out, err = run_aggregate(indir, outdir, sample)
+        assert rc == 0, out + err
+        lines, data_lines = aggr_data_lines(outdir, sample)
+        assert len(data_lines) == 1, data_lines
+        row = dict(zip(lines[0].split("\t"), data_lines[0].split("\t")))
+        assert row["tool"].split(",") == ["circexplorer2", "find_circ"], row
+
+
+def test_dataset_all_zero_keeps_sample_columns():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "results")
+        os.makedirs(indir)
+        for sample in ["S1", "S2"]:
+            write_file(
+                os.path.join(indir, "%s.aggr.txt" % sample),
+                "\t".join(AGGR_HEADER) + "\n"
+            )
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, indir, outdir, "S1,S2"
+        ])
+        assert rc == 0, err
+        out_path = os.path.join(outdir, "results_circRNA.tsv.gz")
+        with gzip.open(out_path, "rb") as handle:
+            text = handle.read().decode("utf-8")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        assert len(lines) == 1, text
+        assert lines[0].split("\t") == [
+            "id", "gene", "strand", "chrom", "startUpBSE", "endDownBSE",
+            "tool", "S1", "S2"
+        ], lines[0]
+
+
+def test_report_zero_rows_no_na():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "results")
+        os.makedirs(indir)
+        write_file(
+            os.path.join(indir, "S1.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n"
+        )
+        out_path = os.path.join(td, "report.html")
+        rc, out, err = run_cmd([
+            rscript(), REPORT_R, indir, out_path
+        ])
+        assert rc == 0, out + err
+        assert os.path.exists(out_path)
+        with open(out_path) as handle:
+            html = handle.read()
+        assert "Top circRNAs" in html
+        assert "<td>NA</td>" not in html, html
+
+
 def extract_shells(path):
     with open(path) as handle:
         text = handle.read()
@@ -386,6 +472,10 @@ def main():
         test_aggregate_two_distinct_callers_count_one_passes,
         test_aggregate_failure_is_not_placeholder,
         test_dataset_zero_fills_comma_and_file_samples,
+        test_common_python_bare_path_with_equals,
+        test_aggregate_paths_with_spaces,
+        test_dataset_all_zero_keeps_sample_columns,
+        test_report_zero_rows_no_na,
         test_all_rules_fail_loudly,
         test_aggregate_rule_crash_no_placeholder,
         test_ciriquant_failure_and_legitimate_zero_paths,

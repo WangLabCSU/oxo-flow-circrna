@@ -12,8 +12,11 @@ Usage:
         circexplorer2=results/SAMPLE.circexplorer2.bed
 
 Each positional input has the form METHOD=PATH (preferred) or PATH (the
-method ID defaults to the file basename). "-" reads stdin under the method
-name "stdin"; use "-t 1" if unlabeled input is intended.
+method ID defaults to the file basename; an existing bare path wins over
+METHOD=PATH parsing). "-" reads stdin under the method name "stdin".
+Legacy merged-file/stdin invocations carry one method and yield no loci at
+the default -t 2; pass per-caller METHOD=PATH inputs for consensus, or use
+"-t 1" if unlabeled input is intended.
 """
 
 import argparse
@@ -79,14 +82,24 @@ def find_common_entries(bed_entries, deviation=0, count_threshold=2):
 
 
 def parse_input_spec(spec):
-    """Return (method, path) for a METHOD=PATH or bare PATH input spec."""
-    if '=' in spec:
-        method, path = spec.split('=', 1)
-        if not method or not path:
-            raise ValueError("invalid input spec (expected METHOD=PATH): %s" % spec)
-        return method, path
+    """Return (method, path) for a METHOD=PATH or bare PATH input spec.
+
+    An existing file path wins over METHOD=PATH parsing, so bare paths that
+    contain '=' (for example /tmp/a=b.bed) remain usable. Method IDs should
+    not contain path separators. Legacy stdin/merged-file input is accepted
+    under a single method ("stdin" or the basename) and therefore cannot
+    reach the default -t 2 consensus threshold on its own.
+    """
     if spec == '-':
         return 'stdin', '-'
+    if os.path.isfile(spec):
+        return os.path.basename(spec), spec
+    if '=' in spec:
+        method, path = spec.split('=', 1)
+        if method and path and '/' not in method and '\\' not in method:
+            return method, path
+        # Treat a path-like left side as a bare path containing '='.
+        return os.path.basename(spec), spec
     return os.path.basename(spec), spec
 
 

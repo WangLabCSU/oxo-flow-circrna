@@ -66,6 +66,10 @@ cd oxo-flow-circrna
 bash test/run.sh   # validate + lint + dry-run on synthetic fixtures + offline unit tests, exits 0
 ```
 
+Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
+the R `data.table` package (for example the `envs/annotation.yaml` environment
+or `conda install -c conda-forge r-data.table`) for the aggregation tests.
+
 The synthetic fixtures carry one exon3->exon2 back-splice junction
 with splice motifs placed at both the exon boundaries (CIRI2's
 gtag_pem_repeat windows) and find_circ's anchor boundaries, so the
@@ -104,7 +108,15 @@ one method, and there is no per-caller read-count threshold: two distinct
 methods each calling the locus with count 1 qualify. A sample with no consensus
 loci gets an explicit header-only `.aggr.txt` (zero circRNAs); `aggregate_dataset`
 keeps every sample from `samples_list` as a matrix column, zero-filling samples
-with no calls.
+with no calls (including when all samples have zero calls).
+
+`scripts/common.py` CLI compatibility: the caller-labelled input form is
+`METHOD=PATH` (an existing bare path wins over this parsing, so paths containing
+`=` work when they exist). Legacy merged-file/stdin invocations
+(`cat *.bed | python common.py -t 2`, `python common.py merged.bed -t 2`) now
+carry a single method (`stdin` or the file basename) and yield no loci at the
+default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use
+`-t 1` for unlabeled input).
 
 ## Reference Data
 

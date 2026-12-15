@@ -68,13 +68,21 @@ AllData <- rbindlist(lapply(fileList, read_one), use.names = TRUE, fill = TRUE)
 
 out_path <- file.path(OutDir, paste0(basename(InDir), "_circRNA.tsv.gz"))
 if (nrow(AllData) == 0) {
-    # zero calls across all samples — emit the canonical empty matrix
+    # Zero calls across all samples: keep the schema stable by retaining the
+    # listed/discovered samples as zero-filled matrix columns.
     message("No circRNAs in any sample — writing an empty matrix")
-    fwrite(data.table(id = character(0), gene = character(0),
-                      strand = character(0), chrom = character(0),
-                      startUpBSE = integer(0), endDownBSE = integer(0),
-                      tool = character(0)),
-           file = out_path, sep = "\t")
+    empty <- data.table(id = character(0), gene = character(0),
+                        strand = character(0), chrom = character(0),
+                        startUpBSE = integer(0), endDownBSE = integer(0),
+                        tool = character(0))
+    matrix_samples <- unique(c(all_samples, sample_ids))
+    matrix_samples <- matrix_samples[nzchar(matrix_samples)]
+    if (length(matrix_samples) > 0) {
+        message("Keeping samples as zero-filled columns: ",
+                paste(matrix_samples, collapse = ", "))
+        for (s in matrix_samples) empty[[s]] <- numeric(0)
+    }
+    fwrite(empty, file = out_path, sep = "\t")
     message("Output: ", out_path)
     message("Total circRNAs: 0")
     quit(save = "no", status = 0)

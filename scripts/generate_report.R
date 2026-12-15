@@ -78,11 +78,14 @@ tr:hover { background: #f8f9fa; }
 <tr><th>Gene</th><th>Chr</th><th>Start</th><th>End</th><th>Strand</th><th>Avg Count</th><th>Methods</th></tr>
 ')
 
-top <- data[, .(avg = mean(count)), by = .(gene, chr, start, end, strand, tool)][order(-avg)][1:min(20, nrow(data))]
-for (i in 1:nrow(top)) {
-  html <- paste0(html, "<tr><td>", top$gene[i], "</td><td>", top$chr[i], "</td><td>",
-                 top$start[i], "</td><td>", top$end[i], "</td><td>", top$strand[i],
-                 "</td><td>", round(top$avg[i], 1), "</td><td>", top$tool[i], "</td></tr>")
+if (nrow(data) > 0) {
+  top <- data[, .(avg = mean(count)), by = .(gene, chr, start, end, strand, tool)][order(-avg)]
+  top <- top[seq_len(min(20, nrow(top)))]
+  for (i in seq_len(nrow(top))) {
+    html <- paste0(html, "<tr><td>", top$gene[i], "</td><td>", top$chr[i], "</td><td>",
+                   top$start[i], "</td><td>", top$end[i], "</td><td>", top$strand[i],
+                   "</td><td>", round(top$avg[i], 1), "</td><td>", top$tool[i], "</td></tr>")
+  }
 }
 
 html <- paste0(html, "</table>

@@ -120,7 +120,7 @@ aggr_circRNA_beds <- function(sample, methods) {
     common_file <- file.path(OutDir, paste0(sample, ".common.txt"))
     unlink(common_file)
 
-    rc <- system2(commonPy, args = c(specs, "-t", "2", "-d", "0"),
+    rc <- system2(commonPy, args = c(shQuote(specs), "-t", "2", "-d", "0"),
                   stdout = common_file)
     if (length(rc) != 1 || is.na(rc) || rc != 0) {
         stop("common.py failed for sample ", sample, " (exit status ",

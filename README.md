@@ -56,15 +56,19 @@ cd oxo-flow-circrna
 - **Reads**: paired FASTQ per sample in `raw/` (`<sample>_1.fastq.gz` /
   `<sample>_2.fastq.gz`); samples are auto-discovered.
 - **Compute**: 8 threads / 32 GB per rule at most.
-- **Tools**: conda environments in `envs/` — one per tool (most tools
-  version-pinned); conda or mamba builds them automatically on first run;
-  no manual tool installation.
+- **Tools**: conda environments in `envs/` — one per tool (tool versions pinned
+  to the versions used by the passing live run); conda or mamba builds them
+  automatically on first run; no manual tool installation.
 
 ## Test
 
 ```bash
-bash test/run.sh   # validate + lint + dry-run on synthetic fixtures, exits 0
+bash test/run.sh   # validate + lint + dry-run on synthetic fixtures + offline unit tests, exits 0
 ```
+
+Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
+the R `data.table` package (for example the `envs/annotation.yaml` environment
+or `conda install -c conda-forge r-data.table`) for the aggregation tests.
 
 The synthetic fixtures carry one exon3->exon2 back-splice junction
 with splice motifs placed at both the exon boundaries (CIRI2's
@@ -78,18 +82,41 @@ caller with zero calls is a completed step, not a failure.
 On the minimal kit, find_circ detects the synthetic circle while the
 other callers report zero calls, so the 2-method ensemble reports no
 consensus — the dataset matrix is written empty rather than failing.
-Both tolerances exist in the scripts themselves (aggregate_beds.R /
+A crashed caller, by contrast, fails its rule: only a successful tool
+exit with zero calls produces an empty BED or zero-circRNA aggregate.
+Both behaviors exist in the scripts themselves (aggregate_beds.R /
 aggregate_dataset.R).
 
 ## Features
 
 - **4 detection methods**: CIRIquant, CIRCexplorer2, find_circ, circRNA_finder
-- **Ensemble aggregation**: High-confidence calls detected by >=2 methods
+- **Ensemble aggregation**: High-confidence calls supported by >=2 distinct methods
+  (no read-count threshold; duplicate records from one caller count once)
 - **Auto-built indexes**: BWA, Bowtie2, STAR, HISAT2 indexes built automatically on first run
-- **Tolerant callers**: Aggregation works even if some callers fail (2+ methods sufficient)
+- **Explicit failure semantics**: a crashed caller fails its rule; completed
+  zero-call callers emit an empty BED and contribute no loci
 - **Single config**: Set `reference_dir` — all paths auto-derived
 - **Sample auto-discovery**: Place FASTQ files in `raw/`, no CSV needed
 - **Comprehensive reports**: HTML reports with statistics and visualizations
+
+### Ensemble definition
+
+A circRNA locus (chromosome, start, end) enters `results/{sample}.aggr.txt` when
+at least **two distinct caller methods** (CIRI, CIRCexplorer2, find_circ,
+circRNA_finder) call that locus. Multiple records from the same caller count as
+one method, and there is no per-caller read-count threshold: two distinct
+methods each calling the locus with count 1 qualify. A sample with no consensus
+loci gets an explicit header-only `.aggr.txt` (zero circRNAs); `aggregate_dataset`
+keeps every sample from `samples_list` as a matrix column, zero-filling samples
+with no calls (including when all samples have zero calls).
+
+`scripts/common.py` CLI compatibility: the caller-labelled input form is
+`METHOD=PATH` (an existing bare path wins over this parsing, so paths containing
+`=` work when they exist). Legacy merged-file/stdin invocations
+(`cat *.bed | python common.py -t 2`, `python common.py merged.bed -t 2`) now
+carry a single method (`stdin` or the file basename) and yield no loci at the
+default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use
+`-t 1` for unlabeled input).
 
 ## Reference Data
 
@@ -179,7 +206,10 @@ FASTQ → fastp → [4 callers in parallel] → aggregate → report
            MultiQC
 ```
 
-Callers are independent — aggregation works with 2+ of 4 methods succeeding.
+Callers are independent. All four caller BED files are declared inputs; a
+caller that crashes fails its rule, while a completed zero-call caller emits an
+empty BED. Aggregation requires calls from at least two distinct methods per
+locus.
 
 ## Requirements
 
@@ -219,8 +249,11 @@ oxo-flow run circrna.oxoflow --skip-env-setup
 
 ### Some callers failed
 
-The pipeline tolerates caller failures — aggregation runs as long as 2+ methods
-produce output. Check individual caller logs in `results/{sample}.XXX/`.
+A caller that crashes fails its rule and is not masked as an empty BED; inspect
+the caller log under `results/{sample}.XXX/` and the rule log. A caller that
+completes legitimately with zero calls writes an empty BED and contributes no
+loci. Aggregation requires at least two distinct caller methods to support a
+locus; at least two caller BED files must be present.
 
 ## Custom Indexes
 

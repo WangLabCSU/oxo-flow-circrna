@@ -14,8 +14,14 @@ threads = 2
 memory = "4G"
 description = "Generate circRNA analysis HTML report"
 shell = """
+set -euo pipefail
 mkdir -p results
+rm -f {output[0]} results/report.log
 Rscript scripts/generate_report.R results {output[0]} 2>&1 | tee results/report.log
+if [ ! -s {output[0]} ]; then
+    echo "ERROR: generate_report.R did not produce expected output: {output[0]}" >&2
+    exit 1
+fi
 echo "Report generated: {output[0]}"
 """
 

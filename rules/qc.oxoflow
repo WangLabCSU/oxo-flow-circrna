@@ -19,7 +19,9 @@ threads = 8
 memory = "8G"
 description = "Adapter trimming and quality filtering with fastp"
 shell = """
+set -euo pipefail
 mkdir -p trimmed qc
+rm -f {output[0]} {output[1]} {output[2]} {output[3]}
 fastp -i {input[0]} -I {input[1]} \
       -o {output[0]} -O {output[1]} \
       --json {output[2]} \
@@ -32,6 +34,12 @@ fastp -i {input[0]} -I {input[1]} \
       --cut_tail \
       --cut_window_size 4 \
       --cut_mean_quality 20
+for f in {output[0]} {output[1]} {output[2]} {output[3]}; do
+    if [ ! -s "$f" ]; then
+        echo "ERROR: fastp did not produce expected output: $f" >&2
+        exit 1
+    fi
+done
 """
 
 [rules.environment]
@@ -45,8 +53,14 @@ output = ["results/multiqc_report.html"]
 depends_on = ["fastp"]
 description = "Aggregate QC metrics with MultiQC"
 shell = """
+set -euo pipefail
 mkdir -p results
+rm -f {output[0]}
 multiqc qc/ -o results/ --force
+if [ ! -s {output[0]} ]; then
+    echo "ERROR: multiqc did not produce expected output: {output[0]}" >&2
+    exit 1
+fi
 """
 
 [rules.environment]

@@ -17,6 +17,9 @@ depends_on = ["fastp"]
 # the whole process group at the limit.
 description = "CIRIquant circRNA detection"
 shell = """
+set -euo pipefail
+rm -f {output[0]}
+rm -rf results/{sample}.CIRI
 mkdir -p results/{sample}.CIRI
 
 BWA=$(command -v bwa) || exit 1
@@ -46,19 +49,33 @@ EOF
 # wait_for_partner for 40+ min). Zero junctions means there is
 # nothing for CIRIquant to quantify, so the empty bed IS its result.
 bwa mem -t {threads} -T 19 {config.bwa_index} {input[0]} {input[1]} \
-    > results/{sample}.CIRI/unmapped.sam 2> /dev/null
+    > results/{sample}.CIRI/unmapped.sam 2> results/{sample}.CIRI/bwa.log
+if [ ! -s results/{sample}.CIRI/unmapped.sam ]; then
+    echo "ERROR: bwa mem produced no SAM output for {sample}" >&2
+    exit 1
+fi
 # CIRI2.pl is not on the env PATH — CIRIquant adds libs/ at runtime.
 CIRI2="$CONDA_PREFIX/lib/python2.7/site-packages/libs/CIRI2.pl"
+if [ ! -x "$CIRI2" ]; then
+    echo "ERROR: CIRI2.pl not found or not executable: $CIRI2" >&2
+    exit 1
+fi
 "$CIRI2" -I results/{sample}.CIRI/unmapped.sam \
     -O results/{sample}.CIRI/{sample}.ciri \
     -F {config.reference_fasta} -A {config.gene_annotation} \
     -0 -T {threads} -G results/{sample}.CIRI/{sample}.ciri2.log
+if [ ! -f results/{sample}.CIRI/{sample}.ciri ]; then
+    echo "ERROR: CIRI2 exited 0 but did not create results/{sample}.CIRI/{sample}.ciri" >&2
+    exit 1
+fi
 # count data rows only — CIRI2's header does NOT start with '#'
 # (live: grep -vc "^#" counted the header as one junction and
 # CIRIquant ran anyway, straight back into the de-novo hang).
-JUNCS=$(tail -n +2 results/{sample}.CIRI/{sample}.ciri | grep -c . || true)
+JUNCS=$(awk 'NR > 1 && NF > 0 { n++ } END { print n + 0 }' results/{sample}.CIRI/{sample}.ciri)
+RESULT_TMP=results/{sample}.CIRI/{sample}.bed.tmp
 if [ "$JUNCS" -eq 0 ]; then
-    echo "CIRI2 predicted no junctions — skipping CIRIquant (upstream de-novo hang on empty prediction)" >&2
+    echo "CIRI2 predicted zero junctions — legitimate empty result; skipping CIRIquant (upstream de-novo hang on empty prediction)" >&2
+    : > "$RESULT_TMP"
 else
     # stdin is /dev/null so CIRIquant's subprocesses cannot hang on
     # the engine's open stdin pipe (belt and braces; the zero-junction
@@ -68,22 +85,26 @@ else
         --config results/{sample}.CIRI/ciriquant.yml \
         --no-gene \
         -o results/{sample}.CIRI -p {sample} -v < /dev/null
+    if [ ! -f results/{sample}.CIRI/{sample}.gtf ]; then
+        echo "ERROR: CIRIquant exited 0 but did not create results/{sample}.CIRI/{sample}.gtf" >&2
+        exit 1
+    fi
+    awk '!/#/ && NF > 0' results/{sample}.CIRI/{sample}.gtf > results/{sample}.CIRI/{sample}.gtf.body
+    if [ ! -s results/{sample}.CIRI/{sample}.gtf.body ]; then
+        echo "CIRIquant produced zero circRNAs — legitimate empty result" >&2
+        : > "$RESULT_TMP"
+    else
+        awk '{print $14}' results/{sample}.CIRI/{sample}.gtf.body | cut -d '.' -f1 > results/{sample}.CIRI/{sample}.counts
+        awk -v OFS="\\t" '{gsub(/[";]/, "", $20); gsub(/[";]/, "", $22); print $1,$4-1,$5,$7,$20,$22}' results/{sample}.CIRI/{sample}.gtf.body > results/{sample}.CIRI/{sample}.tmp
+        paste results/{sample}.CIRI/{sample}.tmp results/{sample}.CIRI/{sample}.counts > "$RESULT_TMP"
+    fi
 fi
-
-if [ -f results/{sample}.CIRI/{sample}.gtf ]; then
-    grep -v "#" results/{sample}.CIRI/{sample}.gtf | awk '{print $14}' | cut -d '.' -f1 > results/{sample}.CIRI/{sample}.counts
-    grep -v "#" results/{sample}.CIRI/{sample}.gtf | awk -v OFS="\\t" '{gsub(/[";]/, "", $20); gsub(/[";]/, "", $22); print $1,$4-1,$5,$7,$20,$22}' > results/{sample}.CIRI/{sample}.tmp
-    paste results/{sample}.CIRI/{sample}.tmp results/{sample}.CIRI/{sample}.counts > {output[0]}
-    rm -f results/{sample}.CIRI/{sample}.tmp results/{sample}.CIRI/{sample}.counts
+if [ ! -f "$RESULT_TMP" ]; then
+    echo "ERROR: failed to build CIRI BED result for {sample}" >&2
+    exit 1
 fi
-if [ ! -f {output[0]} ]; then
-    echo "WARNING: {output[0]} not created — caller may have failed" >&2
-    # Zero junctions is a valid biological result (upstream's channel
-    # just continues empty); the aggregate skips zero-size caller beds
-    # (size > 0 filter) and works with the remaining methods.
-    touch {output[0]}
-fi
-rm -rf results/{sample}.CIRI/align results/{sample}.CIRI/circ 2>/dev/null || true
+mv "$RESULT_TMP" {output[0]}
+rm -rf results/{sample}.CIRI/align results/{sample}.CIRI/circ
 """
 
 [rules.resources]
@@ -104,21 +125,44 @@ threads = 8
 memory = "16G"
 description = "CIRCexplorer2 circRNA detection"
 shell = """
+set -euo pipefail
+rm -f {output[0]}
+rm -rf results/{sample}.circexplorer2
 mkdir -p results/{sample}.circexplorer2
 
 bwa mem -t {threads} -T 19 {config.bwa_index} {input[0]} {input[1]} \
     > results/{sample}.circexplorer2/{sample}_unmapped_bwa.sam 2> results/{sample}.circexplorer2/{sample}_bwa.log
+if [ ! -s results/{sample}.circexplorer2/{sample}_unmapped_bwa.sam ]; then
+    echo "ERROR: bwa mem produced no SAM output for {sample}" >&2
+    exit 1
+fi
 
 CIRCexplorer2 parse -t BWA -b results/{sample}.circexplorer2/{sample}_circ2_result.txt results/{sample}.circexplorer2/{sample}_unmapped_bwa.sam \
     > results/{sample}.circexplorer2/{sample}_parse.log 2>&1
-
-CIRCexplorer2 annotate -r {config.reference_dir}/hg38_ref.txt -g {config.reference_fasta} \
-    -b results/{sample}.circexplorer2/{sample}_circ2_result.txt -o results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt
-
-if [ -f results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt ]; then
-    awk -v OFS="\\t" 'NR>1 {print $1,$2,$3,$6,$13}' results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt > {output[0]}
+if [ ! -f results/{sample}.circexplorer2/{sample}_circ2_result.txt ]; then
+    echo "ERROR: CIRCexplorer2 parse exited 0 but did not create results/{sample}.circexplorer2/{sample}_circ2_result.txt" >&2
+    exit 1
 fi
-if [ ! -f {output[0]} ]; then echo "WARNING: {output[0]} not created — caller may have failed" >&2; fi
+
+PARSED=$(awk 'NF > 0 { n++ } END { print n + 0 }' results/{sample}.circexplorer2/{sample}_circ2_result.txt)
+RESULT_TMP=results/{sample}.circexplorer2/{sample}.bed.tmp
+if [ "$PARSED" -eq 0 ]; then
+    echo "CIRCexplorer2 parse reported zero fusion junctions — legitimate empty result" >&2
+    : > "$RESULT_TMP"
+else
+    CIRCexplorer2 annotate -r {config.reference_dir}/hg38_ref.txt -g {config.reference_fasta} \
+        -b results/{sample}.circexplorer2/{sample}_circ2_result.txt -o results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt
+    if [ ! -f results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt ]; then
+        echo "ERROR: CIRCexplorer2 annotate exited 0 but did not create results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt" >&2
+        exit 1
+    fi
+    awk -v OFS="\\t" 'NR>1 {print $1,$2,$3,$6,$13}' results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt > "$RESULT_TMP"
+fi
+if [ ! -f "$RESULT_TMP" ]; then
+    echo "ERROR: failed to build CIRCexplorer2 BED result for {sample}" >&2
+    exit 1
+fi
+mv "$RESULT_TMP" {output[0]}
 rm -f results/{sample}.circexplorer2/*.sam
 """
 
@@ -135,6 +179,9 @@ threads = 8
 memory = "16G"
 description = "find_circ circRNA detection"
 shell = """
+set -euo pipefail
+rm -f {output[0]}
+rm -rf results/{sample}.find_circ
 mkdir -p results/{sample}.find_circ
 
 bowtie2 -x {config.bowtie2_index} \
@@ -142,6 +189,10 @@ bowtie2 -x {config.bowtie2_index} \
     --threads {threads} \
     --very-sensitive --score-min=C,-15,0 --reorder --mm \
     2> results/{sample}.find_circ/{sample}.bowtie2.log | samtools sort -@ {threads} -o results/{sample}.find_circ/{sample}.bam -
+if [ ! -s results/{sample}.find_circ/{sample}.bam ]; then
+    echo "ERROR: bowtie2/samtools sort produced no BAM output for {sample}" >&2
+    exit 1
+fi
 samtools index -@ {threads} results/{sample}.find_circ/{sample}.bam
 
 samtools view -@ {threads} -hbf 4 results/{sample}.find_circ/{sample}.bam > results/{sample}.find_circ/{sample}.unmapped.bam
@@ -149,22 +200,42 @@ samtools index -@ {threads} results/{sample}.find_circ/{sample}.unmapped.bam
 
 unmapped2anchors.py results/{sample}.find_circ/{sample}.unmapped.bam > results/{sample}.find_circ/{sample}.unmapped.fastq
 
-bowtie2 -q -U results/{sample}.find_circ/{sample}.unmapped.fastq -x {config.bowtie2_index} \
-    --threads {threads} --reorder --mm --very-sensitive --score-min=C,-15,0 \
-    2> results/{sample}.find_circ/{sample}.bowtie2.2nd.log | \
-    find_circ.py -G {config.reference_fasta} -n {sample} \
-    --stats results/{sample}.find_circ/{sample}.sites.log --reads results/{sample}.find_circ/{sample}.spliced_reads.fa \
-    > results/{sample}.find_circ/{sample}.splice_sites.bed
-
-if [ -f results/{sample}.find_circ/{sample}.splice_sites.bed ]; then
-    grep CIRCULAR results/{sample}.find_circ/{sample}.splice_sites.bed | grep -v chrM | \
-        grep UNAMBIGUOUS_BP | grep ANCHOR_UNIQUE | \
-        maxlength.py 100000 > results/{sample}.find_circ/{sample}.filtered.txt
+RESULT_TMP=results/{sample}.find_circ/{sample}.bed.tmp
+if [ ! -s results/{sample}.find_circ/{sample}.unmapped.fastq ]; then
+    echo "No unmapped reads — legitimate empty result for {sample}" >&2
+    : > "$RESULT_TMP"
+else
+    bowtie2 -q -U results/{sample}.find_circ/{sample}.unmapped.fastq -x {config.bowtie2_index} \
+        --threads {threads} --reorder --mm --very-sensitive --score-min=C,-15,0 \
+        2> results/{sample}.find_circ/{sample}.bowtie2.2nd.log | \
+        find_circ.py -G {config.reference_fasta} -n {sample} \
+        --stats results/{sample}.find_circ/{sample}.sites.log --reads results/{sample}.find_circ/{sample}.spliced_reads.fa \
+        > results/{sample}.find_circ/{sample}.splice_sites.bed
+    if [ ! -f results/{sample}.find_circ/{sample}.splice_sites.bed ]; then
+        echo "ERROR: find_circ.py exited 0 but did not create results/{sample}.find_circ/{sample}.splice_sites.bed" >&2
+        exit 1
+    fi
+    # Filter with awk so a legitimate zero-match result is exit 0, unlike
+    # grep's no-match exit 1 under pipefail.
+    awk '/CIRCULAR/ && !/chrM/ && /UNAMBIGUOUS_BP/ && /ANCHOR_UNIQUE/' \
+        results/{sample}.find_circ/{sample}.splice_sites.bed > results/{sample}.find_circ/{sample}.filtered.pre.txt
+    if [ -s results/{sample}.find_circ/{sample}.filtered.pre.txt ]; then
+        maxlength.py 100000 < results/{sample}.find_circ/{sample}.filtered.pre.txt > results/{sample}.find_circ/{sample}.filtered.txt
+    else
+        : > results/{sample}.find_circ/{sample}.filtered.txt
+    fi
     if [ -s results/{sample}.find_circ/{sample}.filtered.txt ]; then
-        awk -v OFS="\\t" '{print $1,$2,$3,$6,$5,$4}' results/{sample}.find_circ/{sample}.filtered.txt > {output[0]}
+        awk -v OFS="\\t" '{print $1,$2,$3,$6,$5,$4}' results/{sample}.find_circ/{sample}.filtered.txt > "$RESULT_TMP"
+    else
+        echo "No filtered circular splice sites — legitimate empty result for {sample}" >&2
+        : > "$RESULT_TMP"
     fi
 fi
-if [ ! -f {output[0]} ]; then echo "WARNING: {output[0]} not created — caller may have failed" >&2; fi
+if [ ! -f "$RESULT_TMP" ]; then
+    echo "ERROR: failed to build find_circ BED result for {sample}" >&2
+    exit 1
+fi
+mv "$RESULT_TMP" {output[0]}
 rm -f results/{sample}.find_circ/*.bam results/{sample}.find_circ/*.bai results/{sample}.find_circ/*.fastq results/{sample}.find_circ/*.fa
 """
 
@@ -181,6 +252,9 @@ threads = 8
 memory = "32G"
 description = "circRNA_finder detection with STAR"
 shell = """
+set -euo pipefail
+rm -f {output[0]}
+rm -rf results/{sample}.circRNA_finder
 mkdir -p results/{sample}.circRNA_finder
 
 STAR --readFilesIn {input[0]} {input[1]} \
@@ -194,17 +268,31 @@ STAR --readFilesIn {input[0]} {input[1]} \
     --outFileNamePrefix results/{sample}.circRNA_finder/{sample}. \
     --readFilesCommand zcat \
     --outStd Log --outSAMtype BAM Unsorted
+if [ ! -f results/{sample}.circRNA_finder/{sample}.Log.final.out ]; then
+    echo "ERROR: STAR exited 0 but did not create results/{sample}.circRNA_finder/{sample}.Log.final.out" >&2
+    exit 1
+fi
 
-if [ -f results/{sample}.circRNA_finder/{sample}.Chimeric.out.junction ]; then
+JUNCTION_FILE=results/{sample}.circRNA_finder/{sample}.Chimeric.out.junction
+RESULT_TMP=results/{sample}.circRNA_finder/{sample}.bed.tmp
+if [ ! -s "$JUNCTION_FILE" ]; then
+    echo "STAR produced no chimeric junctions — legitimate empty result for {sample}" >&2
+    : > "$RESULT_TMP"
+else
     postProcessStarAlignment.pl --starDir results/{sample}.circRNA_finder/ --outDir results/{sample}.circRNA_finder/
-fi
-
-if [ -f results/{sample}.circRNA_finder/{sample}.filteredJunctions.bed ]; then
+    if [ ! -f results/{sample}.circRNA_finder/{sample}.filteredJunctions.bed ]; then
+        echo "ERROR: postProcessStarAlignment.pl exited 0 but did not create results/{sample}.circRNA_finder/{sample}.filteredJunctions.bed" >&2
+        exit 1
+    fi
     awk -v OFS="\\t" -F"\\t" '{print $1,$2,$3,$6,$5}' \
-        results/{sample}.circRNA_finder/{sample}.filteredJunctions.bed > {output[0]}
+        results/{sample}.circRNA_finder/{sample}.filteredJunctions.bed > "$RESULT_TMP"
 fi
-if [ ! -f {output[0]} ]; then echo "WARNING: {output[0]} not created — caller may have failed" >&2; fi
-rm -f results/{sample}.circRNA_finder/*.sam results/{sample}.circRNA_finder/*.bam results/{sample}.circRNA_finder/*.bai 2>/dev/null || true
+if [ ! -f "$RESULT_TMP" ]; then
+    echo "ERROR: failed to build circRNA_finder BED result for {sample}" >&2
+    exit 1
+fi
+mv "$RESULT_TMP" {output[0]}
+rm -f results/{sample}.circRNA_finder/*.sam results/{sample}.circRNA_finder/*.bam results/{sample}.circRNA_finder/*.bai
 """
 
 [rules.environment]

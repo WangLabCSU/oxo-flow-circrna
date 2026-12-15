@@ -1,12 +1,14 @@
 # Aggregation Module - Ensemble circRNA calls
-# Merges results from available detection methods (2+ required)
+# Requires >=2 distinct caller methods per locus (all four caller BEDs are inputs)
 
 [workflow]
 name = "aggregation"
 version = "1.0.0"
 
 # === Aggregate circRNAs per sample ===
-# Tolerates missing caller outputs — runs with 2+ of 4 methods available.
+# All four caller BEDs are declared inputs; failed callers fail their rule and
+# completed zero-call callers contribute empty BEDs. A locus needs >=2
+# distinct methods; a sample with no consensus gets a header-only aggregate.
 [[rules]]
 name = "aggregate"
 input = [
@@ -21,11 +23,14 @@ input = [
 output = ["results/{sample}.aggr.txt"]
 threads = 2
 memory = "8G"
-description = "Aggregate circRNA calls (works with 2+ methods)"
+description = "Aggregate circRNA calls (requires >=2 distinct caller methods)"
 shell = """
+set -euo pipefail
+rm -f {output[0]} results/{sample}_aggregate.log
 Rscript scripts/aggregate_beds.R results results {config.gene_annotation} scripts/common.py {sample} 2>&1 | tee results/{sample}_aggregate.log
-if [ ! -f {output[0]} ]; then
-    echo "No circRNAs detected for {sample}" > {output[0]}
+if [ ! -s {output[0]} ]; then
+    echo "ERROR: aggregate_beds.R did not produce expected output: {output[0]}" >&2
+    exit 1
 fi
 """
 
@@ -42,7 +47,13 @@ threads = 2
 memory = "8G"
 description = "Aggregate circRNAs across all samples"
 shell = """
-Rscript scripts/aggregate_dataset.R results results {config.samples_list} 2>&1 | tee results/dataset_aggregate.log
+set -euo pipefail
+rm -f {output[0]} results/dataset_aggregate.log
+Rscript scripts/aggregate_dataset.R results results "{config.samples_list}" 2>&1 | tee results/dataset_aggregate.log
+if [ ! -s {output[0]} ]; then
+    echo "ERROR: aggregate_dataset.R did not produce expected output: {output[0]}" >&2
+    exit 1
+fi
 """
 
 [rules.environment]

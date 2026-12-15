@@ -4,6 +4,6 @@ channels:
   - bioconda
 dependencies:
   - find_circ=1.2
-  - bowtie2
-  - samtools
+  - bowtie2=2.5.4
+  - samtools=1.18
   - python=2.7

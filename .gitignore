@@ -19,6 +19,10 @@ reference/
 # Conda environments (user creates these)
 .envs/
 
+# Machine-generated live-test evidence belongs in the site evidence branch,
+# not in the workflow repository.
+evidence/
+
 # IDE
 .vscode/
 .idea/
@@ -26,3 +30,7 @@ reference/
 # OS
 .DS_Store
 Thumbs.db
+
+# Python bytecode
+__pycache__/
+*.pyc

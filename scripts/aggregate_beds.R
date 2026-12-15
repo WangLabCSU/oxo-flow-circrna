@@ -2,6 +2,12 @@
 # Aggregate circRNA detection results from multiple methods
 # Usage: Rscript aggregate_beds.R <input_dir> <output_dir> [gtf_file] [common_py] [sample]
 # If sample is provided, only process that sample; otherwise process all samples
+#
+# Ensemble rule (documented in README): a locus is reported when it is
+# supported by at least two DISTINCT caller methods (CIRI, CIRCexplorer2,
+# find_circ, circRNA_finder). Multiple records from the same caller count
+# once, and no per-caller read-count threshold is applied: two methods with
+# count 1 each are a valid consensus.
 
 library(data.table)
 
@@ -31,8 +37,8 @@ gtf_data[, c("gene_id", "gene") := {
     list(gene_id = gene_id, gene = gene)
 }, by = 1:nrow(gtf_data)]
 gtf_data <- unique(gtf_data[, list(chr = V1, start = V4, end = V5,
-    gene_id = substr(sub("gene_id ", "", gene_id), 1, 15),
-    gene = sub("gene_name ", "", gene))])
+    gene_id = substr(trimws(gsub(";.*$", "", sub("gene_id ", "", gene_id))), 1, 15),
+    gene = trimws(gsub(";.*$", "", sub("gene_name ", "", gene))))])
 
 methods <- c("circexplorer2", "circRNA_finder", "CIRI", "find_circ")
 
@@ -42,7 +48,6 @@ if (!is.null(target_sample)) {
     message("Processing single sample: ", target_sample)
 } else {
     fileList <- list.files(InDir, pattern = "\\.bed$", full.names = TRUE)
-    fileList <- fileList[file.info(fileList)$size > 0]
     sample_ids <- unique(gsub("\\.bed$", "", basename(fileList)))
     for (suffix in methods) sample_ids <- gsub(paste0("\\.", suffix, "$"), "", sample_ids)
     sample_ids <- unique(sample_ids)
@@ -56,64 +61,121 @@ overlaps <- function(x, y) {
     foverlaps(x, y)[!is.na(start)]
 }
 
-aggr_circRNA_beds <- function(sample, methods) {
-    bed_files <- file.path(InDir, paste0(sample, ".", methods, ".bed"))
-    nonexists <- !file.exists(bed_files)
+empty_aggr <- function(sample) {
+    data.table(chr = character(0), start = integer(0), end = integer(0),
+               strand = character(0), gene = character(0),
+               tool = character(0), count = numeric(0),
+               sample = character(0))
+}
 
-    if (sum(!nonexists) < 2) {
-        message("  Skipping ", sample, ": only ", sum(!nonexists), " method(s) available")
-        return(invisible(NULL))
+write_aggr <- function(dt, sample) {
+    out_file <- file.path(OutDir, paste0(sample, ".aggr.txt"))
+    fwrite(dt, file = out_file, sep = "\t")
+    message("    Written ", nrow(dt), " circRNAs for ", sample)
+}
+
+write_empty_aggr <- function(sample, reason) {
+    message("    ", reason, " for ", sample, " — writing an explicit zero-call aggregate")
+    write_aggr(empty_aggr(sample), sample)
+}
+
+read_method_bed <- function(m, f) {
+    size <- file.info(f)$size
+    if (is.na(size)) stop("Cannot stat BED file: ", f)
+    # An empty caller BED is a legitimate completed zero-call result.
+    if (size == 0) return(NULL)
+    cols <- if (m == "CIRI") c(1:4, 7) else 1:5
+    d <- tryCatch(
+        fread(f, select = cols, header = FALSE, sep = "\t"),
+        error = function(e) stop("Failed to read BED for method ", m,
+                                 " (", f, "): ", conditionMessage(e))
+    )
+    if (nrow(d) == 0) return(NULL)
+    if (ncol(d) < 5) {
+        stop("BED for method ", m, " has fewer than 5 usable columns: ", f)
+    }
+    d$tool <- m
+    d
+}
+
+aggr_circRNA_beds <- function(sample, methods) {
+    out_file <- file.path(OutDir, paste0(sample, ".aggr.txt"))
+    # Remove any stale aggregate so a crashed run cannot leave an old result.
+    unlink(out_file)
+
+    bed_files <- file.path(InDir, paste0(sample, ".", methods, ".bed"))
+    names(bed_files) <- methods
+    available <- file.exists(bed_files)
+
+    if (sum(available) < 2) {
+        stop("Sample ", sample, ": only ", sum(available),
+             " caller BED file(s) available; at least 2 are required"
+             , if (any(!available)) paste0(" (missing: ",
+                                           paste(methods[!available], collapse = ", "), ")") else "")
     }
 
     message("  Processing ", sample, "...")
-    cmd <- paste("cat", paste(shQuote(bed_files[!nonexists]), collapse = " "),
-                 "|", shQuote(commonPy), "-t 2 -d 0", ">",
-                 shQuote(file.path(OutDir, paste0(sample, ".common.txt"))))
-    system(cmd)
-
+    labels <- methods[available]
+    specs <- paste0(labels, "=", bed_files[available])
     common_file <- file.path(OutDir, paste0(sample, ".common.txt"))
-    if (!file.exists(common_file) || file.info(common_file)$size == 0) {
-        message("    No common circRNAs for ", sample)
+    unlink(common_file)
+
+    rc <- system2(commonPy, args = c(shQuote(specs), "-t", "2", "-d", "0"),
+                  stdout = common_file)
+    if (length(rc) != 1 || is.na(rc) || rc != 0) {
+        stop("common.py failed for sample ", sample, " (exit status ",
+             paste(rc, collapse = ","), ")")
+    }
+    if (!file.exists(common_file)) {
+        stop("common.py did not create expected output for sample ",
+             sample, ": ", common_file)
+    }
+
+    if (file.info(common_file)$size == 0) {
+        unlink(common_file)
+        write_empty_aggr(sample, "No common circRNAs")
         return(invisible(NULL))
     }
 
     bed_common <- tryCatch(
         fread(common_file, header = FALSE, sep = "\t"),
-        error = function(e) NULL
+        error = function(e) stop("Failed to parse common.py output for sample ",
+                                 sample, ": ", conditionMessage(e))
     )
     unlink(common_file)
 
-    if (is.null(bed_common) || nrow(bed_common) == 0) {
-        message("    No common circRNAs for ", sample)
+    if (nrow(bed_common) == 0) {
+        write_empty_aggr(sample, "No common circRNAs")
         return(invisible(NULL))
     }
-
-    colnames(bed_common) <- c("chr", "start", "end")
+    if (ncol(bed_common) < 3) {
+        stop("common.py output has fewer than 3 columns for sample ", sample)
+    }
+    colnames(bed_common)[1:3] <- c("chr", "start", "end")
     bed_common <- bed_common[chr %in% paste0("chr", c(1:22, "X", "Y"))]
     if (nrow(bed_common) == 0) {
-        message("    No valid chromosomes for ", sample)
+        write_empty_aggr(sample, "No valid chromosomes")
         return(invisible(NULL))
     }
 
-    bed_list <- lapply(methods[!nonexists], function(m) {
-        f <- file.path(InDir, paste0(sample, ".", m, ".bed"))
-        d <- tryCatch(
-            fread(f, select = if (m == "CIRI") c(1:4, 7) else 1:5, header = FALSE, sep = "\t"),
-            error = function(e) NULL
-        )
-        if (is.null(d) || nrow(d) == 0) return(NULL)
-        d$tool <- m
-        d
-    })
+    bed_list <- lapply(labels, function(m) read_method_bed(m, bed_files[[m]]))
+    bed_list <- Filter(Negate(is.null), bed_list)
+    if (length(bed_list) == 0) {
+        write_empty_aggr(sample, "No caller BED data")
+        return(invisible(NULL))
+    }
     bed_dt <- rbindlist(bed_list, use.names = FALSE)
-
-    if (is.null(bed_dt) || nrow(bed_dt) == 0) {
-        message("    No BED data for ", sample)
+    if (nrow(bed_dt) == 0) {
+        write_empty_aggr(sample, "No caller BED data")
         return(invisible(NULL))
     }
 
     colnames(bed_dt) <- c("chr", "start", "end", "strand", "count", "tool")
     bed_dt <- bed_dt[!is.na(count)]
+    if (nrow(bed_dt) == 0) {
+        write_empty_aggr(sample, "No caller BED data")
+        return(invisible(NULL))
+    }
 
     bed_dt[, id := paste(chr, start, end, sep = "-")]
     bed_common[, id := paste(chr, start, end, sep = "-")]
@@ -125,20 +187,26 @@ aggr_circRNA_beds <- function(sample, methods) {
     annot <- annot[, list(gene = gene[which.max(ovp_len)]), by = .(id)]
 
     bed_dt2 <- merge(bed_dt, annot, by = "id", all.x = FALSE, all.y = TRUE)
-    solid_ids <- bed_dt2[, .(N = sum(as.numeric(count) >= 2)), by = .(id)][N >= 1]$id
 
+    # Consensus support is counted by DISTINCT caller ID per locus. Duplicate
+    # records from one caller never satisfy the >=2-method rule, and there is
+    # no undocumented read-count filter.
+    solid_ids <- bed_dt2[, .(n_methods = uniqueN(tool)), by = .(id)][n_methods >= 2]$id
     if (length(solid_ids) == 0) {
-        message("    No high-confidence circRNAs for ", sample)
+        write_empty_aggr(sample, "No high-confidence circRNAs")
         return(invisible(NULL))
     }
 
     bed_dt2 <- bed_dt2[id %in% solid_ids]
-    bed_dt2$id <- NULL
-    rv <- bed_dt2[, .(tool = paste(tool, collapse = ","), count = mean(as.numeric(count), na.rm = TRUE)),
-                  by = .(chr, start, end, strand, gene)]
+    per_method <- bed_dt2[, .(count = mean(as.numeric(count), na.rm = TRUE)),
+                          by = .(chr, start, end, strand, gene, tool)]
+    rv <- per_method[, .(tool = paste(sort(unique(tool)), collapse = ","),
+                         count = mean(count, na.rm = TRUE)),
+                     by = .(chr, start, end, strand, gene)]
     rv$sample <- sample
-    fwrite(rv, file = file.path(OutDir, paste0(sample, ".aggr.txt")), sep = "\t")
-    message("    Written ", nrow(rv), " circRNAs for ", sample)
+    setcolorder(rv, c("chr", "start", "end", "strand", "gene",
+                      "tool", "count", "sample"))
+    write_aggr(rv, sample)
 }
 
 for (sample in sample_ids) aggr_circRNA_beds(sample, methods)

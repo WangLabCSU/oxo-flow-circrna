@@ -3,7 +3,7 @@ channels:
   - conda-forge
   - bioconda
 dependencies:
-  - python
-  - r-base=4.2
-  - r-data.table
-  - r-optparse
+  - python=3.15.0
+  - r-base=4.2.3
+  - r-data.table=1.15.4
+  - r-optparse=1.7.5

@@ -14,6 +14,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Install R for offline unit tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-data.table
+          Rscript --version
       - name: Install oxo-flow (latest release tarball)
         run: |
           curl -fL -o oxo-flow.tar.gz \

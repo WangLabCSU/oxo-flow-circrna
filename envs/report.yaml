@@ -3,10 +3,10 @@ channels:
   - conda-forge
   - bioconda
 dependencies:
-  - r-base=4.2
-  - r-rmarkdown
-  - r-plotly
-  - r-ggplot2
-  - r-data.table
-  - r-dt
-  - r-knitr
+  - r-base=4.2.3
+  - r-rmarkdown=2.27
+  - r-plotly=4.10.4
+  - r-ggplot2=3.5.1
+  - r-data.table=1.15.4
+  - r-dt=0.33
+  - r-knitr=1.47

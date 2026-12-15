@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
-Find common circRNA entries across multiple BED files.
+Find common circRNA loci across per-method caller BED files.
+
+A locus is reported only when it is supported by at least ``--count-threshold``
+DISTINCT methods (default: 2). Multiple records from the same method never
+increase the method count for a locus.
 
 Usage:
-    cat *.bed | python common.py -t 2 -d 0
-    python common.py merged.bed -t 2 -d 3
+    python common.py -t 2 -d 0 \
+        CIRI=results/SAMPLE.ciri.bed \
+        circexplorer2=results/SAMPLE.circexplorer2.bed
 
-Arguments:
-    -t, --count-threshold: Minimum number of methods (default: 2)
-    -d, --deviation: Position deviation tolerance in bp (default: 0)
+Each positional input has the form METHOD=PATH (preferred) or PATH (the
+method ID defaults to the file basename). "-" reads stdin under the method
+name "stdin"; use "-t 1" if unlabeled input is intended.
 """
 
 import argparse
+import os
 import sys
-from collections import defaultdict
 
 
 def parse_bed_entry(line):
@@ -32,69 +37,101 @@ def parse_bed_entry(line):
 
 def find_common_entries(bed_entries, deviation=0, count_threshold=2):
     """
-    Find circRNA entries detected by at least count_threshold methods.
+    Find circRNA loci supported by at least count_threshold DISTINCT methods.
 
     Args:
-        bed_entries: List of (chr, start, end) tuples
+        bed_entries: iterable of (chr, start, end, method) tuples. A 3-tuple
+            is accepted for backwards compatibility and treated as method
+            "default", which can never supply more than one method.
         deviation: Allowed position deviation in bp
-        count_threshold: Minimum number of detections
+        count_threshold: Minimum number of distinct methods
 
     Returns:
-        List of common (chr, start, end) tuples
+        List of representative (chr, start, end) tuples, in first-seen order.
     """
-    bed_entries_dict = defaultdict(int)
-    common_entries = []
-
+    clusters = []  # dicts: rep=(chr, start, end), methods=set(method IDs)
     for entry in bed_entries:
         if entry is None:
             continue
-
-        if len(bed_entries_dict) == 0:
-            bed_entries_dict[entry] += 1
+        if len(entry) == 3:
+            chromosome, start, end = entry
+            method = "default"
         else:
-            matched = False
-            for other_entry in list(bed_entries_dict.keys()):
-                if entry[0] == other_entry[0] and \
-                    abs(entry[1] - other_entry[1]) <= deviation and \
-                    abs(entry[2] - other_entry[2]) <= deviation:
-                    bed_entries_dict[other_entry] += 1
-                    matched = True
-                    break
-            if not matched:
-                bed_entries_dict[entry] += 1
+            chromosome, start, end, method = entry
 
-    for entry, count in bed_entries_dict.items():
-        if count >= count_threshold:
-            common_entries.append(entry)
+        matched = False
+        for cluster in clusters:
+            rep = cluster['rep']
+            if chromosome == rep[0] and \
+                    abs(start - rep[1]) <= deviation and \
+                    abs(end - rep[2]) <= deviation:
+                cluster['methods'].add(method)
+                matched = True
+                break
+        if not matched:
+            clusters.append({
+                'rep': (chromosome, start, end),
+                'methods': {method},
+            })
 
-    return common_entries
+    return [cluster['rep'] for cluster in clusters
+            if len(cluster['methods']) >= count_threshold]
+
+
+def parse_input_spec(spec):
+    """Return (method, path) for a METHOD=PATH or bare PATH input spec."""
+    if '=' in spec:
+        method, path = spec.split('=', 1)
+        if not method or not path:
+            raise ValueError("invalid input spec (expected METHOD=PATH): %s" % spec)
+        return method, path
+    if spec == '-':
+        return 'stdin', '-'
+    return os.path.basename(spec), spec
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Find common circRNA entries across multiple BED files.'
+        description='Find common circRNA entries across caller BED files.'
     )
-    parser.add_argument('bed_file', nargs='?',
-                        help='Input BED file. If not provided, read from stdin.')
+    parser.add_argument(
+        'inputs', nargs='*',
+        help='Input BED specs: METHOD=PATH (preferred), a bare PATH '
+             '(method = basename), or "-" for stdin (method = stdin).'
+    )
     parser.add_argument('-d', '--deviation', type=int, default=0,
                         help='Position deviation tolerance in bp (default: 0)')
     parser.add_argument('-t', '--count-threshold', type=int, default=2,
-                        help='Minimum number of methods detecting circRNA (default: 2)')
+                        help='Minimum number of DISTINCT methods detecting '
+                             'a circRNA (default: 2)')
     args = parser.parse_args()
 
+    inputs = args.inputs if args.inputs else ['-']
     bed_entries = []
 
-    if args.bed_file:
-        with open(args.bed_file, 'r') as f:
-            for line in f:
+    for spec in inputs:
+        try:
+            method, path = parse_input_spec(spec)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if path == '-':
+            handle = sys.stdin
+            close = False
+        else:
+            if not os.path.isfile(path):
+                parser.error("input BED not found: %s" % path)
+            handle = open(path, 'r')
+            close = True
+        try:
+            for line in handle:
                 entry = parse_bed_entry(line)
                 if entry:
-                    bed_entries.append(entry)
-    else:
-        for line in sys.stdin:
-            entry = parse_bed_entry(line)
-            if entry:
-                bed_entries.append(entry)
+                    bed_entries.append(
+                        (entry[0], entry[1], entry[2], method)
+                    )
+        finally:
+            if close:
+                handle.close()
 
     common_entries = find_common_entries(
         bed_entries,

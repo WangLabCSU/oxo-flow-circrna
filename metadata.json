@@ -8,7 +8,7 @@
     "repo": "WangLabCSU/oxo-flow-circrna",
     "url": "https://github.com/WangLabCSU/oxo-flow-circrna",
     "tag": "main",
-    "sha": "13660b0548f4df448ea838a3ced52bd82116973a",
+    "sha": "bec6e4b24eaee65ce7dba6491e08f2de97e384a3",
     "license": "Apache-2.0"
   },
   "created": "2026-08-15",
@@ -21,7 +21,7 @@
     "circrna-finder",
     "ensemble"
   ],
-  "description": "Circular RNA detection with four independent callers (CIRIquant, CIRCexplorer2, find_circ, circRNA_finder) and ensemble aggregation of calls supported by at least two methods. Indexes and conda environments are built automatically on first run from a single reference_dir; samples are auto-discovered from raw/ with no CSV.",
+  "description": "Circular RNA detection with four independent callers (CIRIquant, CIRCexplorer2, find_circ, circRNA_finder) and ensemble aggregation of calls supported by at least two distinct methods. Indexes and conda environments are built automatically on first run from a single reference_dir; samples are auto-discovered from raw/ with no CSV.",
   "scope": [
     "aggregate",
     "aggregate_dataset",
@@ -46,7 +46,7 @@
   ],
   "installation": {
     "engine": "oxo-flow >= 0.12.0",
-    "toolchain": "conda envs — one per tool (envs/*.yaml, most tools version-pinned)",
+    "toolchain": "conda envs — one per tool (envs/*.yaml, tool versions pinned)",
     "requirements": [
       "reference_dir with genome.fa, genes.gtf, hg38_ref.txt",
       "paired FASTQ per sample in raw/ (<sample>_1.fastq.gz / <sample>_2.fastq.gz)",

@@ -25,6 +25,9 @@ samples_list = ""
 #   bwa/genome.fa.{bwt,pac,ann,amb,sa}, hisat2/genome.fa.{1-8}.ht2,
 #   bowtie2/genome.fa.*.bt2, star/
 reference_dir = "./reference"
+# Optional comma-separated chromosome allowlist for aggregation. Empty keeps
+# every contig present in caller BEDs (chrM, alt/scaffolds included).
+chrom_filter = ""
 
 # Optional: files outside the default layout. Uncomment and set concrete paths
 # (relative or absolute); each overrides the auto-derived value for that file.

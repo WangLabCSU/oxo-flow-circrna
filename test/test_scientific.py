@@ -379,6 +379,7 @@ def test_aggregate_rule_crash_no_placeholder():
         "{output[0]}": "results/SAMPLE01.aggr.txt",
         "{sample}": "SAMPLE01",
         "{config.gene_annotation}": GTF,
+        "{config.chrom_filter}": "",
     }
     for key, value in replacements.items():
         shell = shell.replace(key, value)

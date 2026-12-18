@@ -1,13 +1,19 @@
 #!/usr/bin/env Rscript
 # Aggregate circRNA detection results from multiple methods
-# Usage: Rscript aggregate_beds.R <input_dir> <output_dir> [gtf_file] [common_py] [sample]
+# Usage: Rscript aggregate_beds.R <input_dir> <output_dir> [gtf_file] [common_py] [sample] [chrom_filter]
 # If sample is provided, only process that sample; otherwise process all samples
 #
 # Ensemble rule (documented in README): a locus is reported when it is
 # supported by at least two DISTINCT caller methods (CIRI, CIRCexplorer2,
 # find_circ, circRNA_finder). Multiple records from the same caller count
 # once, and no per-caller read-count threshold is applied: two methods with
-# count 1 each are a valid consensus.
+# count 1 each are a valid consensus. Loci without a GTF gene overlap are
+# retained and annotated with gene "." (not dropped).
+#
+# chrom_filter (optional; empty/unset by default) is a comma-separated
+# chromosome allowlist. When unset, all contigs present in the caller BEDs
+# (including chrM, alt and scaffold contigs) are retained. It may also be
+# supplied via the CIRRNA_CHROMS environment variable; the CLI argument wins.
 
 library(data.table)
 
@@ -22,23 +28,21 @@ GTF <- if (length(args) >= 3 && args[3] != "") args[3] else NULL
 commonPy <- if (length(args) >= 4 && args[4] != "") args[4] else file.path(dirname(OutDir), "scripts", "common.py")
 target_sample <- if (length(args) >= 5 && args[5] != "") args[5] else NULL
 
+chrom_filter <- NULL
+chrom_filter_arg <- if (length(args) >= 6) trimws(args[6]) else ""
+chrom_filter_env <- trimws(Sys.getenv("CIRRNA_CHROMS", ""))
+if (nzchar(chrom_filter_arg)) {
+    chrom_filter <- trimws(strsplit(chrom_filter_arg, ",", fixed = TRUE)[[1]])
+} else if (nzchar(chrom_filter_env)) {
+    chrom_filter <- trimws(strsplit(chrom_filter_env, ",", fixed = TRUE)[[1]])
+}
+if (!is.null(chrom_filter)) {
+    chrom_filter <- chrom_filter[nzchar(chrom_filter)]
+    if (length(chrom_filter) == 0) chrom_filter <- NULL
+}
+
 stopifnot(dir.exists(InDir))
 if (!dir.exists(OutDir)) dir.create(OutDir, recursive = TRUE)
-if (is.null(GTF) || !file.exists(GTF)) stop("GTF file required")
-if (!file.exists(commonPy)) stop(paste("common.py not found:", commonPy))
-
-message("Reading GTF annotation...")
-gtf_data <- fread(GTF, header = FALSE, sep = "\t", na.strings = c(".", "NA"))
-gtf_data <- gtf_data[V3 == "gene"]
-gtf_data[, c("gene_id", "gene") := {
-    attrs <- tstrsplit(V9, "; ")
-    gene_id <- gsub('"', '', attrs[grep("^gene_id", attrs)])
-    gene <- gsub('"', '', attrs[grep("^gene_name", attrs)])
-    list(gene_id = gene_id, gene = gene)
-}, by = 1:nrow(gtf_data)]
-gtf_data <- unique(gtf_data[, list(chr = V1, start = V4, end = V5,
-    gene_id = substr(trimws(gsub(";.*$", "", sub("gene_id ", "", gene_id))), 1, 15),
-    gene = trimws(gsub(";.*$", "", sub("gene_name ", "", gene))))])
 
 methods <- c("circexplorer2", "circRNA_finder", "CIRI", "find_circ")
 
@@ -52,6 +56,53 @@ if (!is.null(target_sample)) {
     for (suffix in methods) sample_ids <- gsub(paste0("\\.", suffix, "$"), "", sample_ids)
     sample_ids <- unique(sample_ids)
     message("Processing ", length(sample_ids), " samples")
+}
+
+# Remove stale per-sample aggregates before any validation/processing so a
+# failed rerun cannot leave an old result behind.
+for (sample in sample_ids) {
+    unlink(file.path(OutDir, paste0(sample, ".aggr.txt")))
+}
+
+if (is.null(GTF) || !file.exists(GTF)) stop("GTF file required")
+if (!file.exists(commonPy)) stop(paste("common.py not found:", commonPy))
+
+message("Reading GTF annotation...")
+gtf_raw <- fread(GTF, header = FALSE, sep = "\t", na.strings = c(".", "NA"))
+if (nrow(gtf_raw) > 0 && ncol(gtf_raw) < 9) {
+    # data.table::fread skips leading '#' comment lines only when data follows;
+    # a comment-only GTF surfaces as a one-column table of comment lines.
+    if (all(startsWith(as.character(gtf_raw[[1L]]), "#"))) {
+        gtf_raw <- gtf_raw[0]
+    } else {
+        stop("GTF file has fewer than 9 columns: ", GTF)
+    }
+}
+if (nrow(gtf_raw) == 0) {
+    gtf_data <- data.table(chr = character(0), start = integer(0),
+                           end = integer(0), gene_id = character(0),
+                           gene = character(0))
+} else {
+    gtf_data <- gtf_raw[V3 == "gene"]
+    if (nrow(gtf_data) > 0) {
+        attrs <- strsplit(as.character(gtf_data$V9), ";", fixed = TRUE)
+        get_attr <- function(parts, key) {
+            parts <- trimws(parts)
+            parts <- parts[!is.na(parts)]
+            hit <- parts[startsWith(parts, paste0(key, " ")) |
+                         startsWith(parts, paste0(key, "="))]
+            if (length(hit) == 0) return(NA_character_)
+            trimws(gsub('"', "", sub(paste0("^", key, "[ =]+"), "", hit[1L])))
+        }
+        gtf_data[, gene_id := vapply(attrs, get_attr, character(1), key = "gene_id")]
+        gtf_data[, gene := vapply(attrs, get_attr, character(1), key = "gene_name")]
+        gtf_data <- unique(gtf_data[, list(chr = V1, start = V4, end = V5,
+            gene_id = substr(gene_id, 1, 15), gene = gene)])
+    } else {
+        gtf_data <- data.table(chr = character(0), start = integer(0),
+                               end = integer(0), gene_id = character(0),
+                               gene = character(0))
+    }
 }
 
 overlaps <- function(x, y) {
@@ -70,7 +121,15 @@ empty_aggr <- function(sample) {
 
 write_aggr <- function(dt, sample) {
     out_file <- file.path(OutDir, paste0(sample, ".aggr.txt"))
-    fwrite(dt, file = out_file, sep = "\t")
+    tmp_file <- paste0(out_file, ".tmp.", Sys.getpid())
+    on.exit(unlink(tmp_file), add = TRUE)
+    fwrite(dt, file = tmp_file, sep = "\t")
+    if (!file.exists(tmp_file) || file.info(tmp_file)$size == 0) {
+        stop("Failed to write aggregate output: ", out_file)
+    }
+    if (!file.rename(tmp_file, out_file)) {
+        stop("Failed to move aggregate output into place: ", out_file)
+    }
     message("    Written ", nrow(dt), " circRNAs for ", sample)
 }
 
@@ -152,10 +211,12 @@ aggr_circRNA_beds <- function(sample, methods) {
         stop("common.py output has fewer than 3 columns for sample ", sample)
     }
     colnames(bed_common)[1:3] <- c("chr", "start", "end")
-    bed_common <- bed_common[chr %in% paste0("chr", c(1:22, "X", "Y"))]
-    if (nrow(bed_common) == 0) {
-        write_empty_aggr(sample, "No valid chromosomes")
-        return(invisible(NULL))
+    if (!is.null(chrom_filter)) {
+        bed_common <- bed_common[chr %in% chrom_filter]
+        if (nrow(bed_common) == 0) {
+            write_empty_aggr(sample, "No chromosomes matched the configured chrom_filter")
+            return(invisible(NULL))
+        }
     }
 
     bed_list <- lapply(labels, function(m) read_method_bed(m, bed_files[[m]]))
@@ -172,6 +233,9 @@ aggr_circRNA_beds <- function(sample, methods) {
 
     colnames(bed_dt) <- c("chr", "start", "end", "strand", "count", "tool")
     bed_dt <- bed_dt[!is.na(count)]
+    if (!is.null(chrom_filter)) {
+        bed_dt <- bed_dt[chr %in% chrom_filter]
+    }
     if (nrow(bed_dt) == 0) {
         write_empty_aggr(sample, "No caller BED data")
         return(invisible(NULL))
@@ -180,13 +244,28 @@ aggr_circRNA_beds <- function(sample, methods) {
     bed_dt[, id := paste(chr, start, end, sep = "-")]
     bed_common[, id := paste(chr, start, end, sep = "-")]
 
-    annot <- unique(overlaps(bed_common, gtf_data)[, .(id, gene_id, gene, ovp_len = fcase(
-        i.start <= start, i.end - start + 1,
-        i.end >= end, end - i.start + 1,
-        i.start > start, i.end - i.start + 1))])
-    annot <- annot[, list(gene = gene[which.max(ovp_len)]), by = .(id)]
+    # Annotate each consensus locus with the GTF gene sharing the largest
+    # base-pair intersection. The overlap length must be clamped to both
+    # intervals: when the circRNA fully contains the gene, the old unclamped
+    # branch reported circ.end - gene.start + 1 and could pick the wrong gene.
+    annot <- data.table(id = character(0), gene = character(0))
+    if (nrow(gtf_data) > 0) {
+        ov <- overlaps(bed_common, gtf_data)
+        if (nrow(ov) > 0) {
+            ov[, ovp_len := pmin(end, i.end) - pmax(start, i.start) + 1L]
+            annot <- unique(ov[, .(id, gene, ovp_len)])
+            annot[is.na(gene) | !nzchar(gene), gene := "."]
+            setorder(annot, id, -ovp_len, gene)
+            annot <- annot[, .(gene = gene[1L]), by = .(id)]
+        }
+    }
 
-    bed_dt2 <- merge(bed_dt, annot, by = "id", all.x = FALSE, all.y = TRUE)
+    # Left join: every caller record (and therefore every consensus locus,
+    # including intergenic loci and contigs absent from the GTF) survives.
+    # Missing annotation is recorded truthfully as gene ".".
+    bed_dt2 <- merge(bed_dt, annot, by = "id", all.x = TRUE, all.y = FALSE,
+                     sort = FALSE)
+    bed_dt2[is.na(gene) | !nzchar(gene), gene := "."]
 
     # Consensus support is counted by DISTINCT caller ID per locus. Duplicate
     # records from one caller never satisfy the >=2-method rule, and there is
@@ -198,12 +277,17 @@ aggr_circRNA_beds <- function(sample, methods) {
     }
 
     bed_dt2 <- bed_dt2[id %in% solid_ids]
+    # Consensus count metric (documented in README): average duplicate records
+    # within a caller first, then average the per-method means across callers,
+    # weighting each distinct method equally.
     per_method <- bed_dt2[, .(count = mean(as.numeric(count), na.rm = TRUE)),
                           by = .(chr, start, end, strand, gene, tool)]
-    rv <- per_method[, .(tool = paste(sort(unique(tool)), collapse = ","),
+    rv <- per_method[, .(tool = paste(sort(unique(tool), method = "radix"),
+                                       collapse = ","),
                          count = mean(count, na.rm = TRUE)),
                      by = .(chr, start, end, strand, gene)]
     rv$sample <- sample
+    setorder(rv, chr, start, end, strand, gene)
     setcolorder(rv, c("chr", "start", "end", "strand", "gene",
                       "tool", "count", "sample"))
     write_aggr(rv, sample)

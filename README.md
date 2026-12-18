@@ -70,6 +70,18 @@ Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
 the R `data.table` package (for example the `envs/annotation.yaml` environment
 or `conda install -c conda-forge r-data.table`) for the aggregation tests.
 
+The offline suite runs three files: `test_scientific.py` (existing scientific
+contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
+chromosome policy, clamped host-gene overlap, count semantics, tool provenance,
+report escaping/reproducibility, stale-output/failure behavior, env pins and
+static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
+shell expanded and executed with deterministic stubs and real `Rscript`,
+covering success, legitimate zero-result, tool-crash, missing-output and stale
+cleanup branches). The minimal-kit live run still exercises CIRIquant's
+zero-junction path; the non-empty CIRIquant junction path is executed in the
+offline branch suite with a deterministic stub writing a CIRIquant GTF and
+asserting the extracted 7-column BED.
+
 The synthetic fixtures carry one exon3->exon2 back-splice junction
 with splice motifs placed at both the exon boundaries (CIRI2's
 gtag_pem_repeat windows) and find_circ's anchor boundaries, so the
@@ -91,7 +103,8 @@ aggregate_dataset.R).
 
 - **4 detection methods**: CIRIquant, CIRCexplorer2, find_circ, circRNA_finder
 - **Ensemble aggregation**: High-confidence calls supported by >=2 distinct methods
-  (no read-count threshold; duplicate records from one caller count once)
+  (no read-count threshold; duplicate records from one caller count once), with
+  actual per-locus caller support preserved and intergenic loci retained
 - **Auto-built indexes**: BWA, Bowtie2, STAR, HISAT2 indexes built automatically on first run
 - **Explicit failure semantics**: a crashed caller fails its rule; completed
   zero-call callers emit an empty BED and contribute no loci
@@ -117,6 +130,33 @@ with no calls (including when all samples have zero calls).
 carry a single method (`stdin` or the file basename) and yield no loci at the
 default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use
 `-t 1` for unlabeled input).
+
+Loci without any GTF gene overlap (intergenic/novel circles, or contigs absent
+from the GTF) are **retained** and annotated with gene `.`; gene overlap is not
+required for consensus. When multiple GTF genes overlap a locus, the host gene
+is the one with the largest clamped base-pair intersection
+(`min(end, gene.end) - max(start, gene.start) + 1`), with deterministic
+tie-breaking by gene name.
+
+**Consensus count metric**: within each caller, duplicate records for a locus
+are averaged first; then the per-caller means are averaged across the distinct
+supporting callers (each caller weighted equally). For example, two callers
+with counts 1 and 10 produce consensus count 5.5; duplicate records from one
+caller with counts 2 and 4 average to 3 before averaging with the other callers.
+The `tool` column in `{sample}.aggr.txt` is the sorted (C-locale/radix) list of
+actual supporting callers (e.g. `circexplorer2,find_circ`), never a fixed
+placeholder. In `results_circRNA.tsv.gz`, `tool` is the sorted union of callers
+supporting that locus in any sample. The HTML report groups rows by stable
+locus key (`gene:strand:chr:start:end`), averages counts across samples, and
+unions the caller support list for each locus.
+
+**Chromosome policy**: aggregation applies **no hard-coded chromosome filter**
+by default — every contig present in the caller BEDs (including `chrM`, alt and
+scaffold contigs) is retained. Set the optional `chrom_filter` config in
+`circrna.oxoflow` (or pass the sixth `aggregate_beds.R` argument, or set
+`CIRRNA_CHROMS`) to a comma-separated allowlist when a narrower set is wanted;
+the config/CLI value takes precedence over the environment variable. Note
+`find_circ`'s own rule keeps its upstream `!/chrM/` filter for find_circ calls.
 
 ## Reference Data
 
@@ -165,6 +205,10 @@ reference_dir = "./reference"
 # hisat2_index = "/custom/path/hisat2/genome.fa"
 # bowtie2_index = "/custom/path/bowtie2/genome.fa"
 # star_index = "/custom/path/star"
+
+# Optional: comma-separated chromosome allowlist for aggregation.
+# Empty (default) retains all contigs including chrM/alt/scaffolds.
+# chrom_filter = "chr1,chr2,chr3,chrX,chrY"
 ```
 
 Index paths (bwa_index, bowtie2_index, star_index, hisat2_index) are auto-derived from `reference_dir` and declared as `[[references]]`: existing indexes are reused, missing ones are auto-built on first run.
@@ -193,9 +237,9 @@ No CSV file needed.
 | `results/{sample}.circexplorer2.bed` | CIRCexplorer2 calls |
 | `results/{sample}.find_circ.bed` | find_circ calls |
 | `results/{sample}.circRNA_finder.bed` | circRNA_finder calls |
-| `results/{sample}.aggr.txt` | Aggregated calls per sample |
-| `results/results_circRNA.tsv.gz` | Combined circRNAs across all samples |
-| `results/circrna_report.html` | HTML report |
+| `results/{sample}.aggr.txt` | Aggregated calls per sample (actual sorted caller support in `tool`; intergenic gene `.`) |
+| `results/results_circRNA.tsv.gz` | Combined circRNAs across all samples (`tool` = sorted union of supporting callers) |
+| `results/circrna_report.html` | Deterministic HTML report (fields HTML-escaped; no wall-clock timestamp unless `CIRRNA_REPORT_TIMESTAMP` is set) |
 | `results/multiqc_report.html` | QC summary |
 
 ## Pipeline Architecture

@@ -1,5 +1,7 @@
 # Aggregation Module - Ensemble circRNA calls
 # Requires >=2 distinct caller methods per locus (all four caller BEDs are inputs)
+# Intergenic loci (no GTF overlap) are retained with gene "."; no default
+# chromosome filter (optional config chrom_filter allowlist is passed through).
 
 [workflow]
 name = "aggregation"
@@ -27,7 +29,7 @@ description = "Aggregate circRNA calls (requires >=2 distinct caller methods)"
 shell = """
 set -euo pipefail
 rm -f {output[0]} results/{sample}_aggregate.log
-Rscript scripts/aggregate_beds.R results results {config.gene_annotation} scripts/common.py {sample} 2>&1 | tee results/{sample}_aggregate.log
+Rscript scripts/aggregate_beds.R results results {config.gene_annotation} scripts/common.py {sample} "{config.chrom_filter}" 2>&1 | tee results/{sample}_aggregate.log
 if [ ! -s {output[0]} ]; then
     echo "ERROR: aggregate_beds.R did not produce expected output: {output[0]}" >&2
     exit 1

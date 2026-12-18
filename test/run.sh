@@ -68,5 +68,7 @@ echo "==> debug: expanded commands contain no literal {wildcards}"
 
 echo "==> offline scientific unit tests"
 python3 "$REPO_ROOT/test/test_scientific.py"
+python3 "$REPO_ROOT/test/test_regressions.py"
+python3 "$REPO_ROOT/test/test_branches.py"
 
 echo "PASS"

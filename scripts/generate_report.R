@@ -1,6 +1,9 @@
 #!/usr/bin/env Rscript
 # Generate HTML report for circRNA analysis
 # Usage: Rscript generate_report.R <input_dir> <output_file>
+#
+# Reproducibility: no wall-clock timestamp is embedded by default (set
+# CIRRNA_REPORT_TIMESTAMP to include one). All text fields are HTML-escaped.
 
 library(data.table)
 
@@ -13,6 +16,28 @@ OutFile <- args[2]
 aggr_files <- list.files(InDir, pattern = "aggr\\.txt$", full.names = TRUE)
 if (length(aggr_files) == 0) stop("No aggregation files found")
 
+# A stale report must not survive a failed rerun.
+unlink(OutFile)
+
+html_escape <- function(x) {
+    x <- as.character(x)
+    x[is.na(x)] <- ""
+    x <- gsub("&", "&amp;", x, fixed = TRUE)
+    x <- gsub("<", "&lt;", x, fixed = TRUE)
+    x <- gsub(">", "&gt;", x, fixed = TRUE)
+    x <- gsub('"', "&quot;", x, fixed = TRUE)
+    x <- gsub("'", "&#39;", x, fixed = TRUE)
+    x
+}
+
+split_tools <- function(x) {
+    out <- trimws(unlist(strsplit(as.character(x), ",", fixed = TRUE)))
+    out[!is.na(out) & nzchar(out)]
+}
+
+required <- c("chr", "start", "end", "strand", "gene",
+              "tool", "count", "sample")
+
 # A legitimate zero-consensus sample has a header-only aggregate file
 # (written by aggregate_beds.R). Treat that as empty; fail on missing or
 # malformed files rather than silently rendering them as zero circRNAs.
@@ -22,16 +47,17 @@ read_aggr <- function(f) {
         error = function(e) stop("Failed to read aggregation file ", f,
                                  ": ", conditionMessage(e))
     )
+    if (!all(required %in% names(d))) {
+        stop("Aggregation file has unexpected columns: ", f)
+    }
     if (nrow(d) == 0) {
         return(data.table(tool = character(0), count = numeric(0),
                           chr = character(0), start = integer(0),
                           end = integer(0), strand = character(0),
                           gene = character(0), sample = character(0)))
     }
-    required <- c("chr", "start", "end", "strand", "gene",
-                  "tool", "count", "sample")
-    if (!all(required %in% names(d))) {
-        stop("Aggregation file has unexpected columns: ", f)
+    if (any(is.na(d$tool) | !nzchar(trimws(as.character(d$tool))))) {
+        stop("Aggregation file has records without tool support: ", f)
     }
     d
 }
@@ -40,7 +66,21 @@ samples <- unique(data$sample)
 
 n_circrna <- nrow(data)
 n_samples <- length(samples)
-methods_used <- unique(unlist(strsplit(data$tool, ",")))
+methods_used <- unique(unlist(lapply(data$tool, split_tools)))
+methods_used <- if (length(methods_used) > 0) {
+    sort(methods_used, method = "radix")
+} else {
+    character(0)
+}
+genes <- trimws(as.character(data$gene))
+n_genes <- length(unique(genes[!is.na(genes) & nzchar(genes) & genes != "."]))
+
+report_ts <- trimws(Sys.getenv("CIRRNA_REPORT_TIMESTAMP", ""))
+generated_line <- if (nzchar(report_ts)) {
+    paste0("<p>Report generated: ", html_escape(report_ts), "</p>\n")
+} else {
+    ""
+}
 
 html <- paste0('<!DOCTYPE html>
 <html>
@@ -68,36 +108,56 @@ tr:hover { background: #f8f9fa; }
 <div class="stats">
 <div class="stat-box"><h3>', n_samples, '</h3><p>Samples</p></div>
 <div class="stat-box"><h3>', n_circrna, '</h3><p>Total circRNAs</p></div>
-<div class="stat-box"><h3>', length(unique(data$gene)), '</h3><p>Unique Genes</p></div>
+<div class="stat-box"><h3>', n_genes, '</h3><p>Unique Genes</p></div>
 <div class="stat-box"><h3>', length(methods_used), '</h3><p>Methods</p></div>
 </div>
 <h2>Methods</h2>
-<p>Detection methods: ', paste(methods_used, collapse = ", "), '</p>
+<p>Detection methods: ', html_escape(paste(methods_used, collapse = ", ")), '</p>
 <h2>Top circRNAs</h2>
 <table>
 <tr><th>Gene</th><th>Chr</th><th>Start</th><th>End</th><th>Strand</th><th>Avg Count</th><th>Methods</th></tr>
 ')
 
 if (nrow(data) > 0) {
-  top <- data[, .(avg = mean(count)), by = .(gene, chr, start, end, strand, tool)][order(-avg)]
+  data[, id := paste(gene, strand, chr, start, end, sep = ":")]
+  # Stable locus key: id plus the display fields. Rows from different samples
+  # for the same locus merge into one summary row (avg count, union of caller
+  # methods); distinct loci sharing a gene name stay separate via coordinates.
+  top <- data[, .(
+      avg = mean(as.numeric(count), na.rm = FALSE),
+      tool = paste(sort(unique(unlist(lapply(tool, split_tools))),
+                           method = "radix"), collapse = ",")
+  ), by = .(id, gene, chr, start, end, strand)]
+  ord <- order(-top$avg, top$gene, top$chr, top$start, top$end,
+               top$strand, top$id, na.last = TRUE, method = "radix")
+  top <- top[ord]
   top <- top[seq_len(min(20, nrow(top)))]
   for (i in seq_len(nrow(top))) {
-    html <- paste0(html, "<tr><td>", top$gene[i], "</td><td>", top$chr[i], "</td><td>",
-                   top$start[i], "</td><td>", top$end[i], "</td><td>", top$strand[i],
-                   "</td><td>", round(top$avg[i], 1), "</td><td>", top$tool[i], "</td></tr>")
+    html <- paste0(html, "<tr><td>", html_escape(top$gene[i]), "</td><td>",
+                   html_escape(top$chr[i]), "</td><td>",
+                   html_escape(top$start[i]), "</td><td>",
+                   html_escape(top$end[i]), "</td><td>",
+                   html_escape(top$strand[i]), "</td><td>",
+                   sprintf("%.1f", top$avg[i]), "</td><td>",
+                   html_escape(top$tool[i]), "</td></tr>")
   }
 }
 
 html <- paste0(html, "</table>
 <h2>Provenance</h2>
-<p>Report generated: ", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), "</p>
-<p>Pipeline: oxo-flow-circrna v1.0.0</p>
+", generated_line, "<p>Pipeline: oxo-flow-circrna v1.0.0</p>
 </div>
 </body>
 </html>")
 
-writeLines(html, OutFile)
-if (!file.exists(OutFile) || file.info(OutFile)$size == 0) {
+tmp_file <- paste0(OutFile, ".tmp.", Sys.getpid())
+writeLines(html, tmp_file)
+if (!file.exists(tmp_file) || file.info(tmp_file)$size == 0) {
+    unlink(tmp_file)
     stop("Failed to write report: ", OutFile)
+}
+if (!file.rename(tmp_file, OutFile)) {
+    unlink(tmp_file)
+    stop("Failed to move report into place: ", OutFile)
 }
 message("Report saved to: ", OutFile)

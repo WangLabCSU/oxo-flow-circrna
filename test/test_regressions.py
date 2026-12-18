@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Regression tests for live-audit A findings in oxo-flow-circrna.
+
+All tests execute the real R/Python scripts on deterministic synthetic
+fixtures. The few static guards at the bottom are labelled as such.
+"""
+import gzip
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_scientific import (  # noqa: E402
+    REPO, COMMON_PY, AGG_BEDS_R, AGG_DATASET_R, REPORT_R, GTF,
+    AGGR_HEADER, run_cmd, rscript, write_file, write_bed,
+    make_aggregate_input, aggr_data_lines, extract_shells,
+)
+
+
+def run_aggregate2(indir, outdir, sample, chrom_filter=None, env=None):
+    cmd = [rscript(), AGG_BEDS_R, indir, outdir, GTF, COMMON_PY, sample]
+    if chrom_filter is not None:
+        cmd.append(chrom_filter)
+    return run_cmd(cmd, env=env)
+
+
+def read_rows(outdir, sample):
+    lines, data = aggr_data_lines(outdir, sample)
+    header = lines[0].split("\t")
+    return header, [dict(zip(header, ln.split("\t"))) for ln in data]
+
+
+def by_locus(rows):
+    return {(r["chr"], r["start"], r["end"]): r for r in rows}
+
+
+def env_with(key, value):
+    env = os.environ.copy()
+    env[key] = value
+    return env
+
+
+def test_aggregate_intergenic_and_contigs_retained():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": [
+                "chr1\t520\t719\t+\t1",
+                "chr1\t10\t90\t+\t1",
+                "chrM\t10\t90\t+\t2",
+                "chr1_random\t10\t90\t+\t5",
+                "chr2\t10\t90\t+\t1",  # single caller: must stay out
+            ],
+            "find_circ": [
+                "chr1\t520\t719\t+\t3",
+                "chr1\t10\t90\t+\t10",
+                "chrM\t10\t90\t+\t4",
+                "chr1_random\t10\t90\t+\t7",
+            ],
+            "CIRI": ["chr1\t520\t719\t+\t1\t0\t5"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        header, rows = read_rows(outdir, "S1")
+        assert header == AGGR_HEADER, header
+        assert len(rows) == 4, rows
+        loci = by_locus(rows)
+        annotated = loci[("chr1", "520", "719")]
+        assert annotated["gene"] == "G1", annotated
+        assert annotated["tool"].split(",") == [
+            "CIRI", "circexplorer2", "find_circ"], annotated
+        assert abs(float(annotated["count"]) - 3.0) < 1e-9, annotated
+        for key, expected in [
+            (("chr1_random", "10", "90"), 6.0),
+            (("chr1", "10", "90"), 5.5),
+            (("chrM", "10", "90"), 3.0),
+        ]:
+            row = loci[key]
+            assert row["gene"] == ".", (key, row)
+            assert row["tool"].split(",") == ["circexplorer2", "find_circ"], row
+            assert abs(float(row["count"]) - expected) < 1e-9, (key, row)
+        assert ("chr2", "10", "90") not in loci, loci
+
+
+def test_aggregate_empty_gtf_retains_consensus():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        gtf = os.path.join(td, "empty.gtf")
+        write_file(gtf, "## comment-only GTF\n")
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": ["chr1\t10\t90\t+\t5"],
+            "find_circ": ["chr1\t10\t90\t+\t7"],
+        })
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, gtf, COMMON_PY, "S1"
+        ])
+        assert rc == 0, out + err
+        _header, rows = read_rows(outdir, "S1")
+        assert len(rows) == 1 and rows[0]["gene"] == ".", rows
+        assert abs(float(rows[0]["count"]) - 6.0) < 1e-9, rows
+
+        # GTF with non-gene records only (no V3=="gene" rows) behaves the same.
+        exon_gtf = os.path.join(td, "exons_only.gtf")
+        write_file(
+            exon_gtf,
+            'chr1\tt\texon\t100\t850\t.\t+\t.\t'
+            'gene_id "G1"; gene_name "G1"; transcript_id "T1";\n'
+        )
+        outdir2 = os.path.join(td, "out2")
+        os.makedirs(outdir2)
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir2, exon_gtf, COMMON_PY, "S1"
+        ])
+        assert rc == 0, out + err
+        _header, rows = read_rows(outdir2, "S1")
+        assert len(rows) == 1 and rows[0]["gene"] == ".", rows
+
+
+def test_aggregate_chrom_filter_cli_env_and_empty():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        os.makedirs(indir)
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": [
+                "chr1\t520\t719\t+\t1",
+                "chrM\t10\t90\t+\t2",
+                "chr1_random\t10\t90\t+\t5",
+            ],
+            "find_circ": [
+                "chr1\t520\t719\t+\t1",
+                "chrM\t10\t90\t+\t4",
+                "chr1_random\t10\t90\t+\t7",
+            ],
+        })
+        out1 = os.path.join(td, "out_cli")
+        rc, out, err = run_aggregate2(indir, out1, "S1", " chr1 , chrM ")
+        assert rc == 0, out + err
+        _h, rows = read_rows(out1, "S1")
+        assert sorted((r["chr"] for r in rows)) == ["chr1", "chrM"], rows
+
+        out2 = os.path.join(td, "out_env")
+        rc, out, err = run_aggregate2(
+            indir, out2, "S1", env=env_with("CIRRNA_CHROMS", "chr1")
+        )
+        assert rc == 0, out + err
+        _h, rows = read_rows(out2, "S1")
+        assert [r["chr"] for r in rows] == ["chr1"], rows
+
+        out3 = os.path.join(td, "out_cli_wins")
+        rc, out, err = run_aggregate2(
+            indir, out3, "S1", "chrM",
+            env=env_with("CIRRNA_CHROMS", "chr1")
+        )
+        assert rc == 0, out + err
+        _h, rows = read_rows(out3, "S1")
+        assert [r["chr"] for r in rows] == ["chrM"], rows
+
+        out4 = os.path.join(td, "out_none")
+        rc, out, err = run_aggregate2(indir, out4, "S1", "chrUn")
+        assert rc == 0, out + err
+        lines, data = aggr_data_lines(out4, "S1")
+        assert lines[0].split("\t") == AGGR_HEADER and data == [], lines
+
+        out5 = os.path.join(td, "out_blank")
+        rc, out, err = run_aggregate2(indir, out5, "S1", " , ")
+        assert rc == 0, out + err
+        _h, rows = read_rows(out5, "S1")
+        assert len(rows) == 3, rows
+
+
+def test_aggregate_overlap_clamped_selects_correct_gene():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        gtf = os.path.join(td, "genes.gtf")
+        genes = [
+            ("GA", 150, 500),
+            ("GB", 200, 2000),
+            ("GC", 2010, 2020),
+            ("GD", 2050, 2600),
+            ("GE", 2900, 3300),
+            ("GF", 4100, 4300),
+            ("GG", 4900, 5050),
+            ("GH", 5080, 5300),
+        ]
+        with open(gtf, "w") as handle:
+            for name, start, end in genes:
+                handle.write(
+                    'chr1\tt\tgene\t%d\t%d\t.\t+\t.\t'
+                    'gene_id "%s"; gene_name "%s";\n' % (start, end, name, name)
+                )
+        loci = [
+            ("chr1\t100\t1000\t+\t1", "GB"),    # old formula picked GA (851)
+            ("chr1\t2000\t2400\t+\t1", "GD"),   # old picked GC (391 vs 351)
+            ("chr1\t3000\t3100\t+\t1", "GE"),   # circ contained in gene
+            ("chr1\t4000\t4100\t+\t1", "GF"),   # 1 bp inclusive boundary
+            ("chr1\t5000\t5100\t+\t1", "GG"),   # partial left overlap
+        ]
+        rows_by_method = {"circexplorer2": [], "find_circ": []}
+        for row, _gene in loci:
+            rows_by_method["circexplorer2"].append(row)
+            parts = row.split("\t")
+            parts[4] = "2"
+            rows_by_method["find_circ"].append("\t".join(parts))
+        make_aggregate_input(indir, "S1", rows_by_method)
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, gtf, COMMON_PY, "S1"
+        ])
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S1")
+        got = {(r["start"], r["end"]): r["gene"] for r in rows}
+        for row, expected_gene in loci:
+            parts = row.split("\t")
+            assert got[(parts[1], parts[2])] == expected_gene, (row, got)
+
+
+def test_aggregate_count_semantics_mean_of_per_method_means():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": [
+                "chr1\t520\t719\t+\t2",
+                "chr1\t520\t719\t+\t4",
+                "chr1\t600\t800\t+\t1",
+            ],
+            "CIRI": ["chr1\t520\t719\t+\t1\t0\t10"],
+            "find_circ": [
+                "chr1\t520\t719\t+\t6",
+                "chr1\t520\t719\t+\t8",
+            ],
+            "circRNA_finder": ["chr1\t600\t800\t+\t10"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S1")
+        loci = by_locus(rows)
+        first = loci[("chr1", "520", "719")]
+        expected = (3.0 + 10.0 + 7.0) / 3.0
+        assert abs(float(first["count"]) - expected) < 1e-9, first
+        second = loci[("chr1", "600", "800")]
+        assert abs(float(second["count"]) - 5.5) < 1e-9, second
+
+
+def test_aggregate_autodiscover_and_missing_inputs():
+    with tempfile.TemporaryDirectory() as td:
+        results = os.path.join(td, "results")
+        os.makedirs(results)
+        os.makedirs(os.path.join(td, "scripts"))
+        shutil.copy(COMMON_PY, os.path.join(td, "scripts", "common.py"))
+        make_aggregate_input(results, "S1", {
+            "circexplorer2": ["chr1\t520\t719\t+\t1"],
+            "find_circ": ["chr1\t520\t719\t+\t1"],
+        })
+        make_aggregate_input(results, "S2", {
+            "circexplorer2": ["chr1\t10\t90\t+\t1"],
+            "find_circ": ["chr1\t10\t90\t+\t3"],
+        })
+        # No sample argument, no explicit common.py argument: auto-discover
+        # both samples and resolve dirname(outdir)/scripts/common.py.
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, results, results, GTF
+        ])
+        assert rc == 0, out + err
+        _h, rows1 = read_rows(results, "S1")
+        _h, rows2 = read_rows(results, "S2")
+        assert len(rows1) == 1 and rows1[0]["gene"] == "G1", rows1
+        assert len(rows2) == 1 and rows2[0]["gene"] == ".", rows2
+
+        bad_out = os.path.join(td, "bad_out")
+        os.makedirs(bad_out)
+        stale = os.path.join(bad_out, "S1.aggr.txt")
+        write_file(stale, "stale\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, results, bad_out,
+            os.path.join(td, "missing.gtf"), COMMON_PY, "S1"
+        ])
+        assert rc != 0 and "GTF file required" in err, out + err
+        assert not os.path.exists(stale)
+
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, results, bad_out, GTF,
+            os.path.join(td, "missing_common.py"), "S1"
+        ])
+        assert rc != 0 and "common.py not found" in err, out + err
+
+        one = os.path.join(td, "one")
+        os.makedirs(one)
+        write_bed(os.path.join(one, "S1.circexplorer2.bed"),
+                  ["chr1\t520\t719\t+\t1"])
+        write_file(stale, "stale again\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, one, bad_out, GTF, COMMON_PY, "S1"
+        ])
+        assert rc != 0 and "at least 2 are required" in err, out + err
+        assert not os.path.exists(stale)
+
+
+def test_dataset_tool_union_zero_fill_and_stale_rerun():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "results")
+        outdir = os.path.join(td, "out")
+        os.makedirs(indir)
+        os.makedirs(outdir)
+        write_file(
+            os.path.join(indir, "S1.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n" +
+            "chr1\t100\t200\t+\tG1\tcircexplorer2,find_circ\t2\tS1\n" +
+            "chr2\t300\t400\t+\t.\tcircRNA_finder,find_circ\t1\tS1\n"
+        )
+        write_file(
+            os.path.join(indir, "S2.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n" +
+            "chr1\t100\t200\t+\tG1\tCIRI,circexplorer2,find_circ\t4\tS2\n"
+        )
+        write_file(os.path.join(indir, "S3.aggr.txt"),
+                   "\t".join(AGGR_HEADER) + "\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, indir, outdir, "S1,S2,S3,S9"
+        ])
+        assert rc == 0, out + err
+        out_path = os.path.join(outdir, "results_circRNA.tsv.gz")
+        with gzip.open(out_path, "rt") as handle:
+            lines = [ln for ln in handle.read().splitlines() if ln.strip()]
+        header = lines[0].split("\t")
+        assert header == [
+            "id", "gene", "strand", "chrom", "startUpBSE", "endDownBSE",
+            "tool", "S1", "S2", "S3", "S9"], header
+        rows = {ln.split("\t")[0]: dict(zip(header, ln.split("\t")))
+                for ln in lines[1:]}
+        assert len(rows) == 2, rows
+        a = rows["G1:+:chr1:100:200"]
+        assert a["tool"] == "CIRI,circexplorer2,find_circ", a
+        assert (float(a["S1"]), float(a["S2"]), float(a["S3"]),
+                float(a["S9"])) == (2.0, 4.0, 0.0, 0.0), a
+        b = rows[".:+:chr2:300:400"]
+        assert b["tool"] == "circRNA_finder,find_circ", b
+        assert (float(b["S1"]), float(b["S2"])) == (1.0, 0.0), b
+
+        # Single-sample list (no comma) keeps all files, zero-fills others.
+        out_single = os.path.join(td, "out_single")
+        os.makedirs(out_single)
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, indir, out_single, "S1"
+        ])
+        assert rc == 0, out + err
+        with gzip.open(
+            os.path.join(out_single, "results_circRNA.tsv.gz"), "rt"
+        ) as handle:
+            single_header = handle.read().splitlines()[0].split("\t")
+        assert single_header[-2:] == ["S1", "S2"], single_header
+
+        # Rerun with all-zero aggregates must replace stale matrix rows.
+        for sample in ["S1", "S2"]:
+            write_file(os.path.join(indir, sample + ".aggr.txt"),
+                       "\t".join(AGGR_HEADER) + "\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, indir, outdir, "S1,S2,S3,S9"
+        ])
+        assert rc == 0, out + err
+        with gzip.open(out_path, "rt") as handle:
+            lines = [ln for ln in handle.read().splitlines() if ln.strip()]
+        assert len(lines) == 1, lines
+        assert "four_methods" not in lines[0]
+
+        # Malformed input fails closed and removes a pre-existing stale output.
+        bad_in = os.path.join(td, "bad_in")
+        os.makedirs(bad_in)
+        write_file(os.path.join(bad_in, "S1.aggr.txt"),
+                   "chr\tstart\tend\tstrand\tgene\tcount\tsample\n")
+        bad_out_path = os.path.join(outdir, "bad_in_circRNA.tsv.gz")
+        with open(bad_out_path, "wb") as handle:
+            handle.write(b"stale\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, bad_in, outdir, "S1"
+        ])
+        assert rc != 0 and "unexpected columns" in err, out + err
+        assert not os.path.exists(bad_out_path)
+
+
+def test_report_escaping_deterministic_key_and_top20():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "results")
+        os.makedirs(indir)
+        write_file(
+            os.path.join(indir, "S1.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n" +
+            "chr1\t100\t200\t+\tG1\tcircexplorer2,find_circ\t1\tS1\n" +
+            "chr1\t500\t600\t+\tG1\tcircexplorer2,find_circ\t4\tS1\n" +
+            "chrM\t10\t90\t+\t.\tcircexplorer2,find_circ\t2\tS1\n" +
+            "chrX\t1\t2\t+\t<script>alert(\"x\")&'\ta&b,c<d\t5\tS1\n"
+        )
+        write_file(
+            os.path.join(indir, "S2.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n" +
+            "chr1\t100\t200\t+\tG1\tCIRI,find_circ\t3\tS2\n"
+        )
+        out1 = os.path.join(td, "r1.html")
+        out2 = os.path.join(td, "r2.html")
+        rc, out, err = run_cmd([rscript(), REPORT_R, indir, out1])
+        assert rc == 0, out + err
+        time.sleep(1.1)
+        rc, out, err = run_cmd([rscript(), REPORT_R, indir, out2])
+        assert rc == 0, out + err
+        with open(out1) as handle:
+            html1 = handle.read()
+        with open(out2) as handle:
+            html2 = handle.read()
+        assert html1 == html2, "report must be byte-reproducible"
+        assert "Report generated" not in html1
+        assert "<script>alert" not in html1
+        assert "&lt;script&gt;alert(&quot;x&quot;)&amp;&#39;" in html1
+        assert "a&amp;b" in html1 and "c&lt;d" in html1
+        assert html1.count("<td>chr1</td><td>100</td><td>200</td>") == 1
+        assert "<td>2.0</td><td>CIRI,circexplorer2,find_circ</td>" in html1
+        assert "<td>G1</td><td>chr1</td><td>500</td><td>600</td>" in html1
+        # Unique Genes excludes the intergenic "." placeholder (G1 + XSS gene).
+        assert "<h3>2</h3><p>Unique Genes</p>" in html1
+
+        out_ts = os.path.join(td, "rts.html")
+        rc, out, err = run_cmd(
+            [rscript(), REPORT_R, indir, out_ts],
+            env=env_with("CIRRNA_REPORT_TIMESTAMP", "2026-01-02 <b>&")
+        )
+        assert rc == 0, out + err
+        with open(out_ts) as handle:
+            html_ts = handle.read()
+        assert ("Report generated: 2026-01-02 &lt;b&gt;&amp;"
+                in html_ts), html_ts
+
+        # 25 loci sharing one gene name: all stay distinct, top 20 shown.
+        top_dir = os.path.join(td, "top")
+        os.makedirs(top_dir)
+        lines = ["\t".join(AGGR_HEADER)]
+        for i in range(25):
+            lines.append(
+                "chr1\t%d\t%d\t+\tGENE\tcircexplorer2,find_circ\t%d\tS1"
+                % (1000 + i * 100, 1050 + i * 100, 25 - i)
+            )
+        write_file(os.path.join(top_dir, "S1.aggr.txt"), "\n".join(lines) + "\n")
+        out_top = os.path.join(td, "top.html")
+        rc, out, err = run_cmd([rscript(), REPORT_R, top_dir, out_top])
+        assert rc == 0, out + err
+        with open(out_top) as handle:
+            html_top = handle.read()
+        assert html_top.count("<tr><td>") == 20, html_top.count("<tr><td>")
+        assert "<td>1000</td><td>1050</td>" in html_top
+        assert "<td>2900</td><td>2950</td>" in html_top
+        assert "<td>3000</td><td>3050</td>" not in html_top
+        assert "<td>GENE</td><td>chr1</td>" in html_top
+
+        # Malformed input fails closed and removes a stale report.
+        bad_dir = os.path.join(td, "bad")
+        os.makedirs(bad_dir)
+        write_file(os.path.join(bad_dir, "S1.aggr.txt"),
+                   "chr\tstart\tend\tstrand\tgene\tcount\tsample\n")
+        stale = os.path.join(td, "stale.html")
+        write_file(stale, "old report\n")
+        rc, out, err = run_cmd([rscript(), REPORT_R, bad_dir, stale])
+        assert rc != 0 and "unexpected columns" in err, out + err
+        assert not os.path.exists(stale)
+
+
+def test_common_python_branches_and_multi_record_callers():
+    spec = importlib.util.spec_from_file_location("circrna_common", COMMON_PY)
+    common = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(common)
+    assert common.parse_bed_entry("chr1\t100") is None
+    assert common.parse_bed_entry("chr1\tx\t200") is None
+    assert common.parse_bed_entry("chr1\t100\t200") == ("chr1", 100, 200)
+    assert common.find_common_entries([None], 0, 1) == []
+    assert common.find_common_entries(
+        [("chr1", 1, 2)], 0, 1) == [("chr1", 1, 2)]
+    assert common.find_common_entries(
+        [("chr1", 1, 2)], 0, 2) == []
+    boundary = [
+        ("chr1", 100, 200, "toolA"),
+        ("chr1", 102, 200, "toolB"),
+    ]
+    assert common.find_common_entries(boundary, 1, 2) == []
+    assert common.find_common_entries(boundary, 2, 2) == [("chr1", 100, 200)]
+    assert common.parse_input_spec("-") == ("stdin", "-")
+
+    with tempfile.TemporaryDirectory() as td:
+        bed = os.path.join(td, "a=b.bed")
+        write_bed(bed, ["chr1\t100\t200\t+\t1"])
+        assert common.parse_input_spec(bed) == ("a=b.bed", bed)
+        assert common.parse_input_spec("toolA=" + bed) == ("toolA", bed)
+        assert common.parse_input_spec("/no/such/a=b.bed") == (
+            "a=b.bed", "/no/such/a=b.bed")
+        rc, _out, err = run_cmd([
+            sys.executable, COMMON_PY, os.path.join(td, "missing.bed")
+        ])
+        assert rc != 0 and "not found" in err, err
+        proc = subprocess.run(
+            [sys.executable, COMMON_PY, "-t", "1", "-"],
+            input=b"chr1\t5\t9\t+\t1\n", stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.decode().strip() == "chr1\t5\t9"
+
+        bed_a = os.path.join(td, "A.bed")
+        bed_b = os.path.join(td, "B.bed")
+        write_bed(bed_a, [
+            "chr1\t100\t200\t+\t1",
+            "chr1\t100\t200\t+\t1",
+            "chr2\t300\t400\t+\t1",
+            "chr3\t500\t600\t+\t1",
+        ])
+        write_bed(bed_b, [
+            "chr1\t101\t200\t+\t1",
+            "chr2\t300\t400\t+\t1",
+        ])
+        rc, out, err = run_cmd([
+            sys.executable, COMMON_PY, "-t", "2", "-d", "0",
+            "A=" + bed_a, "B=" + bed_b
+        ])
+        assert rc == 0, err
+        assert out.strip().splitlines() == ["chr2\t300\t400"], out
+        rc, out, err = run_cmd([
+            sys.executable, COMMON_PY, "-t", "2", "-d", "1",
+            "A=" + bed_a, "B=" + bed_b
+        ])
+        assert rc == 0, err
+        assert out.strip().splitlines() == [
+            "chr1\t100\t200", "chr2\t300\t400"], out
+
+
+def test_env_pins_and_static_guards():
+    env_dir = os.path.join(REPO, "envs")
+    yaml_files = sorted(f for f in os.listdir(env_dir)
+                        if f.endswith(".yaml") and not f.startswith("."))
+    assert len(yaml_files) >= 8, yaml_files
+    for fname in yaml_files:
+        deps = []
+        in_deps = False
+        with open(os.path.join(env_dir, fname)) as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped.startswith("dependencies:"):
+                    in_deps = True
+                    continue
+                if in_deps and stripped.startswith("- "):
+                    deps.append(stripped[2:].strip())
+        assert deps, "no dependencies parsed from %s" % fname
+        for dep in deps:
+            assert re.match(r"^[A-Za-z0-9_.+-]+=[^=<>!~\s]+$", dep), (
+                fname, dep)
+
+    # Static guards (not executed behaviour) complement the executed tests.
+    with open(AGG_BEDS_R) as handle:
+        agg_text = handle.read()
+    assert 'paste0("chr", c(1:22' not in agg_text
+    assert "pmin(end, i.end) - pmax(start, i.start) + 1L" in agg_text
+    assert "all.x = TRUE, all.y = FALSE" in agg_text
+    with open(AGG_DATASET_R) as handle:
+        ds_text = handle.read()
+    assert "four_methods" not in ds_text
+    with open(REPORT_R) as handle:
+        report_text = handle.read()
+    assert "Sys.time()" not in report_text
+    assert "html_escape" in report_text
+
+    shell_files = [
+        os.path.join(REPO, "rules", "qc.oxoflow"),
+        os.path.join(REPO, "rules", "callers.oxoflow"),
+        os.path.join(REPO, "rules", "aggregation.oxoflow"),
+        os.path.join(REPO, "rules", "report.oxoflow"),
+    ]
+    shells = []
+    for path in shell_files:
+        shells.extend(extract_shells(path))
+    assert len(shells) == 9, len(shells)
+    for shell in shells:
+        assert "set -euo pipefail" in shell
+        assert "rm -f {output[0]}" in shell
+    agg_shells = extract_shells(os.path.join(REPO, "rules",
+                                             "aggregation.oxoflow"))
+    assert '"{config.chrom_filter}"' in agg_shells[0]
+
+
+def test_aggregate_missing_gene_name_and_malformed_inputs():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        gtf = os.path.join(td, "noname.gtf")
+        write_file(gtf, 'chr1\tt\tgene\t100\t850\t.\t+\t.\tgene_id "G9";\n')
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": ["chr1\t520\t719\t+\t2"],
+            "find_circ": ["chr1\t520\t719\t+\t4"],
+        })
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, gtf, COMMON_PY, "S1"
+        ])
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S1")
+        assert len(rows) == 1 and rows[0]["gene"] == ".", rows
+        assert abs(float(rows[0]["count"]) - 3.0) < 1e-9, rows
+
+        stale = os.path.join(outdir, "S1.aggr.txt")
+        bad_gtf = os.path.join(td, "bad.gtf")
+        write_file(bad_gtf, "chr1\tt\tgene\t100\t850\n")
+        write_file(stale, "stale\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, bad_gtf, COMMON_PY, "S1"
+        ])
+        assert rc != 0 and "fewer than 9 columns" in err, out + err
+        assert not os.path.exists(stale)
+
+        bad_in = os.path.join(td, "bad_in")
+        os.makedirs(bad_in)
+        make_aggregate_input(bad_in, "S1", {
+            "circexplorer2": ["chr1\t520\t719"],  # only 3 columns
+            "find_circ": ["chr1\t520\t719\t+\t4"],
+        })
+        write_file(stale, "stale\n")
+        rc, out, err = run_aggregate2(bad_in, outdir, "S1")
+        assert rc != 0 and "Failed to read BED for method circexplorer2" in err, (
+            out + err)
+        assert not os.path.exists(stale)
+
+
+def test_script_usage_and_missing_file_branches():
+    with tempfile.TemporaryDirectory() as td:
+        for script in [AGG_BEDS_R, AGG_DATASET_R, REPORT_R]:
+            rc, out, err = run_cmd([rscript(), script])
+            assert rc != 0 and "Usage:" in err, (script, out + err)
+        empty = os.path.join(td, "empty")
+        outdir = os.path.join(td, "out")
+        os.makedirs(empty)
+        os.makedirs(outdir)
+        rc, out, err = run_cmd([rscript(), AGG_DATASET_R, empty, outdir])
+        assert rc != 0 and "No aggregation files found" in err, out + err
+        rc, out, err = run_cmd([
+            rscript(), REPORT_R, empty, os.path.join(td, "r.html")
+        ])
+        assert rc != 0 and "No aggregation files found" in err, out + err
+
+
+def main():
+    tests = [
+        test_aggregate_intergenic_and_contigs_retained,
+        test_aggregate_empty_gtf_retains_consensus,
+        test_aggregate_chrom_filter_cli_env_and_empty,
+        test_aggregate_overlap_clamped_selects_correct_gene,
+        test_aggregate_count_semantics_mean_of_per_method_means,
+        test_aggregate_autodiscover_and_missing_inputs,
+        test_aggregate_missing_gene_name_and_malformed_inputs,
+        test_dataset_tool_union_zero_fill_and_stale_rerun,
+        test_report_escaping_deterministic_key_and_top20,
+        test_common_python_branches_and_multi_record_callers,
+        test_env_pins_and_static_guards,
+        test_script_usage_and_missing_file_branches,
+    ]
+    for test in tests:
+        test()
+        print("ok - %s" % test.__name__)
+    print("PASS: %d regression tests" % len(tests))
+
+
+if __name__ == "__main__":
+    main()

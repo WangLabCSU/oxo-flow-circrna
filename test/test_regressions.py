@@ -226,6 +226,92 @@ def test_aggregate_overlap_clamped_selects_correct_gene():
             assert got[(parts[1], parts[2])] == expected_gene, (row, got)
 
 
+def test_aggregate_overlap_bed_gtf_coordinate_systems_and_boundaries():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        gtf = os.path.join(td, "genes.gtf")
+        genes = [
+            # BED chr1 150 160 is 1-based bases 151..160:
+            # A_WRONG 150..157 overlaps 151..157 = 7 bp; Z_RIGHT 151..158
+            # overlaps 151..158 = 8 bp and must win (raw closed-interval math
+            # tied at 8 and picked A_WRONG alphabetically).
+            ("chr1", "A_WRONG", 150, 157),
+            ("chr1", "Z_RIGHT", 151, 158),
+            # Equal true overlap for BED chr1 399 410 (bases 400..410):
+            # deterministic tie-breaking picks the lexicographically first.
+            ("chr1", "TIE_A", 400, 410),
+            ("chr1", "TIE_B", 400, 410),
+            # BED chr2 200 220 is 1-based bases 201..220; a gene ending at
+            # 200 has no true overlap (raw closed-interval math reported 1 bp).
+            ("chr2", "G_ENDS_200", 100, 200),
+            # BED chr1 700 720 is bases 701..720: left gene ends at 700 (no
+            # overlap), G_START_701 overlaps 5 bp, G_END_720 overlaps 6 bp,
+            # G_AFTER_721 starts after the BED end (no overlap).
+            ("chr1", "G_TOUCH_END_700", 600, 700),
+            ("chr1", "G_START_701", 701, 705),
+            ("chr1", "G_END_720", 715, 720),
+            ("chr1", "G_AFTER_721", 721, 800),
+        ]
+        with open(gtf, "w") as handle:
+            for chrom, name, start, end in genes:
+                handle.write(
+                    '%s\tt\tgene\t%d\t%d\t.\t+\t.\t'
+                    'gene_id "%s"; gene_name "%s";\n'
+                    % (chrom, start, end, name, name)
+                )
+        loci = [
+            ("chr1\t150\t160\t+\t1", "Z_RIGHT"),
+            ("chr1\t399\t410\t+\t1", "TIE_A"),
+            ("chr2\t200\t220\t+\t1", "."),
+            ("chr1\t700\t720\t+\t1", "G_END_720"),
+        ]
+        rows_by_method = {"circexplorer2": [], "find_circ": []}
+        for row, _gene in loci:
+            rows_by_method["circexplorer2"].append(row)
+            parts = row.split("\t")
+            parts[4] = "2"
+            rows_by_method["find_circ"].append("\t".join(parts))
+        make_aggregate_input(indir, "S1", rows_by_method)
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, gtf, COMMON_PY, "S1"
+        ])
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S1")
+        got = {(r["chr"], r["start"], r["end"]): r["gene"] for r in rows}
+        for row, expected_gene in loci:
+            parts = row.split("\t")
+            assert got[(parts[0], parts[1], parts[2])] == expected_gene, (
+                row, got)
+
+
+def test_aggregate_consensus_requires_exact_coordinates():
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        for idx, (start, end) in enumerate([("101", "200"), ("100", "201")]):
+            outdir = os.path.join(td, "out_shifted_%d" % idx)
+            make_aggregate_input(indir, "S1", {
+                "circexplorer2": ["chr1\t100\t200\t+\t3"],
+                "find_circ": ["chr1\t%s\t%s\t+\t4" % (start, end)],
+            })
+            rc, out, err = run_aggregate2(indir, outdir, "S1")
+            assert rc == 0, out + err
+            lines, data = aggr_data_lines(outdir, "S1")
+            assert lines[0].split("\t") == AGGR_HEADER and data == [], (
+                start, end, lines)
+        outdir = os.path.join(td, "out_exact")
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": ["chr1\t100\t200\t+\t3"],
+            "find_circ": ["chr1\t100\t200\t+\t4"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S1")
+        assert len(rows) == 1, rows
+        assert (rows[0]["start"], rows[0]["end"]) == ("100", "200"), rows
+
+
 def test_aggregate_count_semantics_mean_of_per_method_means():
     with tempfile.TemporaryDirectory() as td:
         indir = os.path.join(td, "in")
@@ -492,6 +578,26 @@ def test_common_python_branches_and_multi_record_callers():
     ]
     assert common.find_common_entries(boundary, 1, 2) == []
     assert common.find_common_entries(boundary, 2, 2) == [("chr1", 100, 200)]
+    end_boundary = [
+        ("chr1", 100, 200, "toolA"),
+        ("chr1", 100, 202, "toolB"),
+    ]
+    assert common.find_common_entries(end_boundary, 1, 2) == []
+    assert common.find_common_entries(end_boundary, 2, 2) == [
+        ("chr1", 100, 200)]
+    cross_boundary = [
+        ("chr1", 100, 200, "toolA"),
+        ("chr1", 101, 203, "toolB"),
+    ]
+    assert common.find_common_entries(cross_boundary, 2, 2) == []
+    assert common.find_common_entries(cross_boundary, 3, 2) == [
+        ("chr1", 100, 200)]
+    try:
+        common.find_common_entries([], -1, 2)
+    except ValueError as exc:
+        assert "deviation must be >= 0" in str(exc)
+    else:
+        raise AssertionError("negative deviation must be rejected")
     assert common.parse_input_spec("-") == ("stdin", "-")
 
     with tempfile.TemporaryDirectory() as td:
@@ -505,6 +611,12 @@ def test_common_python_branches_and_multi_record_callers():
             sys.executable, COMMON_PY, os.path.join(td, "missing.bed")
         ])
         assert rc != 0 and "not found" in err, err
+        proc = subprocess.run(
+            [sys.executable, COMMON_PY, "-t", "1", "--deviation=-1", "-"],
+            input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        assert proc.returncode != 0, proc.stdout
+        assert "--deviation must be >= 0" in proc.stderr.decode(), proc.stderr
         proc = subprocess.run(
             [sys.executable, COMMON_PY, "-t", "1", "-"],
             input=b"chr1\t5\t9\t+\t1\n", stdout=subprocess.PIPE,
@@ -565,7 +677,10 @@ def test_env_pins_and_static_guards():
     with open(AGG_BEDS_R) as handle:
         agg_text = handle.read()
     assert 'paste0("chr", c(1:22' not in agg_text
+    assert "start := start + 1L" in agg_text
     assert "pmin(end, i.end) - pmax(start, i.start) + 1L" in agg_text
+    assert "ov <- ov[ovp_len > 0L]" in agg_text
+    assert '"-t", "2", "-d", "0"' in agg_text
     assert "all.x = TRUE, all.y = FALSE" in agg_text
     with open(AGG_DATASET_R) as handle:
         ds_text = handle.read()
@@ -658,6 +773,8 @@ def main():
         test_aggregate_empty_gtf_retains_consensus,
         test_aggregate_chrom_filter_cli_env_and_empty,
         test_aggregate_overlap_clamped_selects_correct_gene,
+        test_aggregate_overlap_bed_gtf_coordinate_systems_and_boundaries,
+        test_aggregate_consensus_requires_exact_coordinates,
         test_aggregate_count_semantics_mean_of_per_method_means,
         test_aggregate_autodiscover_and_missing_inputs,
         test_aggregate_missing_gene_name_and_malformed_inputs,

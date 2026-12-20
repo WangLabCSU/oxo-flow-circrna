@@ -156,7 +156,10 @@ else
         echo "ERROR: CIRCexplorer2 annotate exited 0 but did not create results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt" >&2
         exit 1
     fi
-    awk -v OFS="\\t" 'NR>1 {print $1,$2,$3,$6,$13}' results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt > "$RESULT_TMP"
+    # CIRCexplorer2 annotate (fix_fusion) writes BED rows directly with NO
+    # header; skip only blank/comment lines so the first (or only) circRNA is
+    # never dropped.
+    awk -v OFS="\\t" 'NF > 0 && $0 !~ /^#/ {print $1,$2,$3,$6,$13}' results/{sample}.circexplorer2/{sample}_circ2_result_ann.txt > "$RESULT_TMP"
 fi
 if [ ! -f "$RESULT_TMP" ]; then
     echo "ERROR: failed to build CIRCexplorer2 BED result for {sample}" >&2

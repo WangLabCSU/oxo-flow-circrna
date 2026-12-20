@@ -26,6 +26,13 @@ done
 cd "$WORKDIR/repo"
 mkdir -p raw
 cp test/fixtures/raw/*.fastq.gz raw/
+# oxo-flow 0.37+ treats missing declared reference inputs as blocking errors
+# during dry-run (0.36.1 only warned); stage minimal placeholders from the
+# shipped fixtures so validate/lint/dry-run/debug run on a fresh clone.
+mkdir -p reference
+cp test/fixtures/reference/genome.fa reference/
+cp test/fixtures/reference/genes.gtf reference/
+cp test/fixtures/reference/hg38_ref.txt reference/
 
 echo "==> validate"
 "$OXO" validate circrna.oxoflow
@@ -54,7 +61,7 @@ if [ "$LINT_ERRCOUNT" -ne 0 ]; then
 fi
 echo "lint: ok (engine exit $LINT_RC, summary error count $LINT_ERRCOUNT)"
 
-echo "==> dry-run (samples from fixtures; missing external references are warnings, not errors)"
+echo "==> dry-run (samples and minimal reference placeholders from fixtures; index builds are planned)"
 # Engine headline wording changed in oxo-flow 0.20.1 (Traitome/oxo-flow#432):
 # the old "DAG: (dry-run) N rules would execute" became
 # "Plan: would run: N | skip: M | completed: K". Accept either so CI passes

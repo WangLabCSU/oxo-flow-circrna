@@ -202,8 +202,15 @@ elif [ "$sub" = "annotate" ]; then
     crash) exit 5;;
     missing) exit 0;;
     ok)
-      printf 'chr\\tstart\\tend\\tgene\\tscore\\tstrand\\tthickStart\\tthickEnd\\tcolor\\tregCount\\ta\\tb\\tcount\\n' > "$out"
-      printf 'chr1\\t100\\t200\\tG1\\t0\\t+\\t100\\t200\\t0\\t1\\tfoo\\tbar\\t7\\n' >> "$out"
+      # Real CIRCexplorer2 annotate (fix_fusion) writes BED rows with NO header:
+      # 18 columns, $6=strand, $13=read count. Single-row case exercises the
+      # first (and only) row preservation requirement.
+      printf 'chr1\\t100\\t200\\tcircular_RNA/7\\t7\\t+\\t100\\t100\\t0,0,0\\t1\\t100,\\t0,\\t7\\tcircRNA\\tG1\\tG1_t1\\t1\\tNone|None\\n' > "$out"
+      ;;
+    multi)
+      # Two headerless rows: the first row must survive and stay first.
+      printf 'chr1\\t100\\t200\\tcircular_RNA/7\\t7\\t+\\t100\\t100\\t0,0,0\\t1\\t100,\\t0,\\t7\\tcircRNA\\tG1\\tG1_t1\\t1\\tNone|None\\n' > "$out"
+      printf 'chr1\\t300\\t400\\tcircular_RNA/3\\t3\\t-\\t300\\t300\\t0,0,0\\t1\\t100,\\t0,\\t3\\tcircRNA\\tG2\\tG2_t1\\t1\\tNone|None\\n' >> "$out"
       ;;
   esac
 fi
@@ -235,6 +242,34 @@ fi
         with open(out_bed) as handle:
             assert handle.read() == "chr1\t100\t200\t+\t7\n"
         assert "CIRCexplorer2|annotate" in read_log(log)
+
+        # Multi-row headerless output: first row preserved, in order.
+        write_file(out_bed, "stale\n")
+        e_multi = env.copy()
+        e_multi["STUB_CE_ANNOT_MODE"] = "multi"
+        rc, out, err = run_shell(CALLERS[1], repl, td, e_multi)
+        assert rc == 0, out + err
+        with open(out_bed) as handle:
+            assert handle.read() == (
+                "chr1\t100\t200\t+\t7\n"
+                "chr1\t300\t400\t-\t3\n"
+            )
+
+        # Mutation guard: reverting the headerless filter to the old NR>1
+        # header-skip drops the first (only) row, proving the assertions above
+        # detect that regression.
+        mutated = CALLERS[1].replace(
+            "'NF > 0 && $0 !~ /^#/ {print $1,$2,$3,$6,$13}'",
+            "'NR>1 {print $1,$2,$3,$6,$13}'",
+        )
+        assert mutated != CALLERS[1], "mutation guard did not match shell"
+        write_file(out_bed, "stale\n")
+        rc, out, err = run_shell(mutated, repl, td, env)
+        assert rc == 0, out + err
+        assert os.path.getsize(out_bed) == 0, (
+            "mutation guard: old NR>1 filter should drop the headerless "
+            "first/only row"
+        )
 
         for key, value in [("STUB_CE_MODE", "nofile")]:
             write_file(out_bed, "stale\n")

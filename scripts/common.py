@@ -6,6 +6,13 @@ A locus is reported only when it is supported by at least ``--count-threshold``
 DISTINCT methods (default: 2). Multiple records from the same method never
 increase the method count for a locus.
 
+Coordinates match EXACTLY by default (``-d 0``): a cluster requires the same
+chromosome and identical start and end coordinates. ``aggregate_beds.R``
+deliberately invokes this script with ``-t 2 -d 0`` so consensus never merges
+nearby loci. ``--deviation N`` (N >= 0) is an explicit opt-in tolerance applied
+independently to start and end (``abs(delta) <= N``); the cluster's
+representative coordinates are those of its first-seen record.
+
 Usage:
     python common.py -t 2 -d 0 \
         CIRI=results/SAMPLE.ciri.bed \
@@ -46,12 +53,16 @@ def find_common_entries(bed_entries, deviation=0, count_threshold=2):
         bed_entries: iterable of (chr, start, end, method) tuples. A 3-tuple
             is accepted for backwards compatibility and treated as method
             "default", which can never supply more than one method.
-        deviation: Allowed position deviation in bp
+        deviation: Allowed position deviation in bp, applied independently to
+            start and end (abs(delta) <= deviation). Must be >= 0; 0 requires
+            exact coordinates.
         count_threshold: Minimum number of distinct methods
 
     Returns:
         List of representative (chr, start, end) tuples, in first-seen order.
     """
+    if deviation < 0:
+        raise ValueError("deviation must be >= 0")
     clusters = []  # dicts: rep=(chr, start, end), methods=set(method IDs)
     for entry in bed_entries:
         if entry is None:
@@ -118,6 +129,8 @@ def main():
                         help='Minimum number of DISTINCT methods detecting '
                              'a circRNA (default: 2)')
     args = parser.parse_args()
+    if args.deviation < 0:
+        parser.error("--deviation must be >= 0")
 
     inputs = args.inputs if args.inputs else ['-']
     bed_entries = []

@@ -245,14 +245,20 @@ aggr_circRNA_beds <- function(sample, methods) {
     bed_common[, id := paste(chr, start, end, sep = "-")]
 
     # Annotate each consensus locus with the GTF gene sharing the largest
-    # base-pair intersection. The overlap length must be clamped to both
-    # intervals: when the circRNA fully contains the gene, the old unclamped
-    # branch reported circ.end - gene.start + 1 and could pick the wrong gene.
+    # base-pair intersection. Coordinate systems differ: BED columns 2-3 are
+    # 0-based half-open [start, end), i.e. 1-based bases start+1 .. end, while
+    # GTF columns 4-5 are 1-based inclusive. Convert BED to 1-based inclusive
+    # before foverlaps so both intervals use the same coordinate system and
+    # the clamped intersection length is exact at boundaries (a BED starting
+    # at 200 does not overlap a GTF gene ending at 200).
     annot <- data.table(id = character(0), gene = character(0))
     if (nrow(gtf_data) > 0) {
-        ov <- overlaps(bed_common, gtf_data)
+        bed_1based <- copy(bed_common)
+        bed_1based[, start := start + 1L]
+        ov <- overlaps(bed_1based, gtf_data)
         if (nrow(ov) > 0) {
             ov[, ovp_len := pmin(end, i.end) - pmax(start, i.start) + 1L]
+            ov <- ov[ovp_len > 0L]
             annot <- unique(ov[, .(id, gene, ovp_len)])
             annot[is.na(gene) | !nzchar(gene), gene := "."]
             setorder(annot, id, -ovp_len, gene)

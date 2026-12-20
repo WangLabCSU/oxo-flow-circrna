@@ -30,7 +30,8 @@ oxo-flow run circrna.oxoflow -j 16
 
 ### 1. Install oxo-flow
 
-Requires **oxo-flow ≥ 0.12.0**. Release binary (recommended):
+Requires **oxo-flow ≥ 0.36.1** (tested with 0.36.1 and 0.37.0; the CI
+acceptance test runs both). Release binary (recommended):
 
 ```bash
 curl -fL -o oxo-flow.tar.gz \
@@ -69,6 +70,10 @@ bash test/run.sh   # validate + lint + dry-run on synthetic fixtures + offline u
 Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
 the R `data.table` package (for example the `envs/annotation.yaml` environment
 or `conda install -c conda-forge r-data.table`) for the aggregation tests.
+CI runs `test/run.sh` on oxo-flow 0.36.1 and 0.37.0. oxo-flow 0.37+ treats
+missing declared reference inputs as blocking errors during dry-run, so
+`test/run.sh` stages minimal reference placeholders (`genome.fa`, `genes.gtf`,
+`hg38_ref.txt`) from the shipped fixtures before validate/lint/dry-run/debug.
 
 The offline suite runs three files: `test_scientific.py` (existing scientific
 contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
@@ -123,6 +128,15 @@ loci gets an explicit header-only `.aggr.txt` (zero circRNAs); `aggregate_datase
 keeps every sample from `samples_list` as a matrix column, zero-filling samples
 with no calls (including when all samples have zero calls).
 
+**Exact-coordinate consensus constraint:** aggregation invokes
+`scripts/common.py` with `-t 2 -d 0`. Calls from different methods form a
+consensus only when chromosome, start, and end match **exactly**; any 1-bp
+coordinate difference keeps them as separate loci and therefore yields no
+consensus. The workflow applies no fuzzy/tolerance merging. `common.py`
+accepts `--deviation N` (N >= 0) as an explicit CLI diagnostic tolerance,
+applied independently to start and end (`abs(delta) <= N`), but aggregation
+deliberately pins `-d 0` to keep consensus exact and avoid silent locus drift.
+
 `scripts/common.py` CLI compatibility: the caller-labelled input form is
 `METHOD=PATH` (an existing bare path wins over this parsing, so paths containing
 `=` work when they exist). Legacy merged-file/stdin invocations
@@ -133,10 +147,14 @@ default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use
 
 Loci without any GTF gene overlap (intergenic/novel circles, or contigs absent
 from the GTF) are **retained** and annotated with gene `.`; gene overlap is not
-required for consensus. When multiple GTF genes overlap a locus, the host gene
-is the one with the largest clamped base-pair intersection
-(`min(end, gene.end) - max(start, gene.start) + 1`), with deterministic
-tie-breaking by gene name.
+required for consensus. GTF columns 4–5 are 1-based inclusive, while BED
+columns 2–3 are 0-based half-open; aggregation converts each BED interval to
+1-based inclusive (`start + 1 .. end`) before intersecting GTF genes. When
+multiple GTF genes overlap a locus, the host gene is the one with the largest
+exact base-pair intersection (`min(end, gene.end) - max(start, gene.start) + 1`
+in 1-based inclusive coordinates), with deterministic tie-breaking by gene
+name. A BED locus starting at 200 (first base 201) therefore does not overlap a
+gene ending at 200.
 
 **Consensus count metric**: within each caller, duplicate records for a locus
 are averaged first; then the per-caller means are averaged across the distinct
@@ -257,7 +275,7 @@ locus.
 
 ## Requirements
 
-- **oxo-flow** >= 0.12.0
+- **oxo-flow** >= 0.36.1 (tested on 0.36.1 and 0.37.0)
 - **Conda / Mamba / Micromamba** (auto-detected)
 - **Memory**: 32GB recommended (CIRIquant and circRNA_finder need 32GB each)
 - **Disk**: 50GB+ for indices, varies for outputs

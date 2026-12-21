@@ -23,6 +23,7 @@ input = [
     "results/{sample}.circRNA_finder.bed",
     "{config.gene_annotation}",
     "scripts/aggregate_beds.R",
+    "scripts/aggregate_helpers.R",
     "scripts/common.py"
 ]
 output = ["results/{sample}.aggr.txt"]

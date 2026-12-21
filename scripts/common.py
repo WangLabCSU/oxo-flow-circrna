@@ -40,8 +40,18 @@ Output is headerless tab-separated: chromosome, start, end, strand.
 import argparse
 import os
 import sys
+from typing import NamedTuple
 
 STRANDS = ("+", "-", ".")
+
+
+class BedEntry(NamedTuple):
+    """Strand-aware parsed caller BED row: (chromosome, start, end, strand)."""
+
+    chromosome: str
+    start: int
+    end: int
+    strand: str
 
 
 def normalize_strand(value):
@@ -51,11 +61,15 @@ def normalize_strand(value):
 
 
 def parse_bed_entry(line):
-    """Parse a normalized caller BED row into (chr, start, end, strand).
+    """Parse a normalized caller BED row into a :class:`BedEntry`.
 
-    Caller BED files in this workflow carry the circular RNA strand in column
-    4. Rows with fewer than 4 columns (or a non-strand column 4) get the
-    unknown strand ``"."``.
+    The returned ``BedEntry`` is a 4-field named tuple
+    ``(chromosome, start, end, strand)`` that compares/unpacks like a plain
+    tuple, but its type marks it as strand-aware so it can be passed directly
+    to :func:`find_common_entries` without the legacy 4-tuple ambiguity
+    (where the fourth field is a method label). Caller BED files in this
+    workflow carry the circular RNA strand in column 4. Rows with fewer than
+    4 columns (or a non-strand column 4) get the unknown strand ``"."``.
     """
     parts = line.strip().split('\t')
     if len(parts) < 3:
@@ -67,28 +81,45 @@ def parse_bed_entry(line):
     except ValueError:
         return None
     strand = normalize_strand(parts[3]) if len(parts) >= 4 else "."
-    return (chromosome, start, end, strand)
+    return BedEntry(chromosome, start, end, strand)
 
 
 def _unpack_entry(entry):
     """Return (chr, start, end, strand, method) from a supported entry shape.
 
-    Supported shapes:
-      3-tuple: (chr, start, end)                 -> strand ".", method "default"
-      4-tuple: (chr, start, end, method)         -> strand "." (legacy API)
+    New-style shapes:
+      BedEntry: (chromosome, start, end, strand) -> strand normalized,
+          method "default" (unlabeled caller entry)
       5-tuple: (chr, start, end, strand, method) -> strand normalized
+    Legacy shapes:
+      3-tuple: (chr, start, end)                 -> strand ".", method "default"
+      4-tuple: (chr, start, end, method)         -> strand "."
+
+    A plain 4-tuple whose fourth field is a strand token ("+", "-", ".") is
+    rejected as ambiguous: pass the BedEntry returned by parse_bed_entry, or
+    a 5-tuple (chr, start, end, strand, method), to carry strand.
     """
+    if isinstance(entry, BedEntry):
+        return (entry.chromosome, entry.start, entry.end,
+                normalize_strand(entry.strand), "default")
     if len(entry) == 3:
         chromosome, start, end = entry
         return (chromosome, start, end, ".", "default")
     if len(entry) == 4:
-        chromosome, start, end, method = entry
-        return (chromosome, start, end, ".", method)
+        chromosome, start, end, fourth = entry
+        if isinstance(fourth, str) and fourth.strip() in STRANDS:
+            raise ValueError(
+                "ambiguous 4-item bed entry %r: a plain 4-tuple is the "
+                "legacy (chr, start, end, method) form; pass a BedEntry from "
+                "parse_bed_entry or a 5-tuple (chr, start, end, strand, "
+                "method) to carry strand" % (entry,))
+        return (chromosome, start, end, ".", fourth)
     if len(entry) == 5:
         chromosome, start, end, strand, method = entry
         return (chromosome, start, end, normalize_strand(strand), method)
     raise ValueError(
-        "bed entry must be a 3-, 4- or 5-tuple, got %d items" % len(entry)
+        "bed entry must be a BedEntry or a 3-, 4- or 5-tuple, got %d items"
+        % len(entry)
     )
 
 
@@ -97,12 +128,16 @@ def find_common_entries(bed_entries, deviation=0, count_threshold=2):
     Find circRNA loci supported by at least count_threshold DISTINCT methods.
 
     Args:
-        bed_entries: iterable of (chr, start, end, strand, method) tuples.
-            A 4-tuple is accepted for backwards compatibility as
-            (chr, start, end, method) with strand "."; a 3-tuple is treated
-            as method "default" with strand "." and can never supply more
-            than one method. Strand is part of the locus key and must match
-            exactly even when deviation > 0.
+        bed_entries: iterable of strand-aware entries:
+            - :class:`BedEntry` from ``parse_bed_entry`` (method "default"),
+            - 5-tuple ``(chr, start, end, strand, method)``,
+            - legacy 3-tuple ``(chr, start, end)`` (strand ".", method
+              "default"), or legacy 4-tuple ``(chr, start, end, method)``
+              (strand "."). A plain 4-tuple with a strand token in field 4
+              is rejected as ambiguous; use a BedEntry or 5-tuple instead.
+            Entries with method "default" can never supply more than one
+            method. Strand is part of the locus key and must match exactly
+            even when deviation > 0.
         deviation: Allowed position deviation in bp, applied independently to
             start and end (abs(delta) <= deviation). Must be >= 0; 0 requires
             exact coordinates.
@@ -200,7 +235,8 @@ def main():
                 entry = parse_bed_entry(line)
                 if entry:
                     bed_entries.append(
-                        (entry[0], entry[1], entry[2], entry[3], method)
+                        (entry.chromosome, entry.start, entry.end,
+                         entry.strand, method)
                     )
         finally:
             if close:

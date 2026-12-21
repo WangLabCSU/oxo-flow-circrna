@@ -142,6 +142,46 @@ def test_common_python_distinct_methods():
     assert common.find_common_entries(same_strand, 0, 2) == [
         ("chr1", 100, 200, "-")]
 
+    # D1 composition regression: parse_bed_entry returns a typed BedEntry
+    # that find_common_entries recognizes as strand-aware (not as a legacy
+    # (chr, start, end, method) 4-tuple). Opposite-strand parse outputs must
+    # never form a false cross-strand consensus.
+    plus = common.parse_bed_entry("chr1\t100\t200\t+\t5")
+    minus = common.parse_bed_entry("chr1\t100\t200\t-\t5")
+    assert isinstance(plus, common.BedEntry)
+    assert isinstance(minus, common.BedEntry)
+    assert plus == ("chr1", 100, 200, "+")
+    assert minus == ("chr1", 100, 200, "-")
+    assert common.find_common_entries([plus, minus], 0, 2) == []
+    assert common.find_common_entries([plus, minus], 5, 2) == []
+    # Each BedEntry is an unlabeled ("default") record: threshold 1 returns
+    # its real strand (never "."); two unlabeled records cannot make 2 methods.
+    assert common.find_common_entries([plus], 0, 1) == [
+        ("chr1", 100, 200, "+")]
+    assert common.find_common_entries([minus], 0, 1) == [
+        ("chr1", 100, 200, "-")]
+    assert common.find_common_entries([plus, plus], 0, 2) == []
+    # Legacy 3-/4-tuple compatibility is preserved (strand ".").
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "toolA"),
+        ("chr1", 100, 200, "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, ".")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200),
+        ("chr1", 100, 200),
+    ], 0, 1) == [("chr1", 100, 200, ".")]
+    # A plain 4-tuple carrying a strand token is ambiguous with the legacy
+    # method field and is rejected instead of silently ignoring the strand.
+    for bad in [("chr1", 100, 200, "+"), ("chr1", 100, 200, "-"),
+                ("chr1", 100, 200, "."), ("chr1", 100, 200, " + ")]:
+        try:
+            common.find_common_entries([bad], 0, 1)
+        except ValueError as exc:
+            assert "ambiguous 4-item bed entry" in str(exc), exc
+        else:
+            raise AssertionError(
+                "ambiguous 4-tuple must be rejected: %r" % (bad,))
+
 
 def test_common_python_cli_labels():
     with tempfile.TemporaryDirectory() as td:

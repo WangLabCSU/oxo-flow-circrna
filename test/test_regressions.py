@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_scientific import (  # noqa: E402
     REPO, COMMON_PY, AGG_BEDS_R, AGG_DATASET_R, REPORT_R, GTF,
-    AGGR_HEADER, run_cmd, rscript, write_file, write_bed,
+    AGGR_HEADER, run_cmd, rscript, write_file, write_bed, chmod_x,
     make_aggregate_input, aggr_data_lines, extract_shells,
 )
 
@@ -768,6 +768,36 @@ def test_common_python_branches_and_multi_record_callers():
     assert common.find_common_entries(cross_boundary, 2, 2) == []
     assert common.find_common_entries(cross_boundary, 3, 2) == [
         ("chr1", 100, 200, ".")]
+
+    # 5-tuple strand normalization: invalid / NA / whitespace values become
+    # "." or the trimmed valid strand, and unknown never matches a known
+    # strand.
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "x", "toolA"),
+        ("chr1", 100, 200, "NA", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, ".")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, " + ", "toolA"),
+        ("chr1", 100, 200, "+", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, "+")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, " - ", "toolA"),
+        ("chr1", 100, 200, "-", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, "-")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "x", "toolA"),
+        ("chr1", 100, 200, "+", "toolB"),
+    ], 0, 2) == []
+    # Invalid entry lengths fail closed with a clear message.
+    for bad in [("chr1", 100),
+                ("chr1", 100, 200, "+", "toolA", "extra")]:
+        try:
+            common.find_common_entries([bad], 0, 1)
+        except ValueError as exc:
+            assert "BedEntry or a 3-, 4- or 5-tuple" in str(exc), exc
+        else:
+            raise AssertionError(
+                "invalid bed entry length must be rejected: %r" % (bad,))
     try:
         common.find_common_entries([], -1, 2)
     except ValueError as exc:
@@ -828,6 +858,140 @@ def test_common_python_branches_and_multi_record_callers():
             "chr1\t100\t200\t+", "chr2\t300\t400\t+"], out
 
 
+def test_aggregate_unknown_strand_normalization_and_gene():
+    """D2: invalid/NA/whitespace strands normalize to '.' through R.
+
+    Executed through scripts/aggregate_beds.R: raw invalid strand values
+    must not leak into the output, must match common.py's normalized locus
+    key, must keep GTF gene annotation on the normalized '.' locus, and
+    must form consensus only with other normalized-unknown callers.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "CIRI": [
+                "chr1\t520\t719\tx\t0\t.\t2",       # invalid -> "."
+                "chr1\t600\t800\t + \t0\t.\t7",     # whitespace '+' -> "+"
+                "chr1\t10\t90\t   \t0\t.\t5",       # whitespace-only -> "."
+            ],
+            "circexplorer2": [
+                "chr1\t520\t719\tNA\t4",            # NA -> "."
+                "chr1\t600\t800\t+\t3",
+                "chr1\t10\t90\t?\t3",               # unknown -> "."
+            ],
+            "find_circ": [
+                "chr1\t520\t719\t+\t10",            # lone '+' at 520: not emitted
+            ],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        _header, rows = read_rows(outdir, "S1")
+        assert len(rows) == 3, rows
+        by_locus = {(r["chr"], r["start"], r["end"]): r for r in rows}
+        expected = {
+            ("chr1", "10", "90"): (".", ".", 4.0),
+            ("chr1", "520", "719"): (".", "G1", 3.0),
+            ("chr1", "600", "800"): ("+", "G1", 5.0),
+        }
+        for key, (strand, gene, count) in expected.items():
+            row = by_locus[key]
+            assert row["strand"] == strand, (key, row)
+            assert row["gene"] == gene, (key, row)
+            assert row["tool"].split(",") == [
+                "CIRI", "circexplorer2"], (key, row)
+            assert abs(float(row["count"]) - count) < 1e-9, (key, row)
+        assert all(r["strand"] in ("+", "-", ".") for r in rows), rows
+        assert all("find_circ" not in r["tool"] for r in rows), rows
+        assert ("chr1", "520", "719") not in {
+            (r["chr"], r["start"], r["end"]) for r in rows
+            if r["strand"] == "+"}, rows
+
+        # common.py normalizes the same caller files to the same loci/strands.
+        common_py = [sys.executable, COMMON_PY, "-t", "2", "-d", "0",
+                     "CIRI=" + os.path.join(indir, "S1.CIRI.bed"),
+                     "circexplorer2=" + os.path.join(
+                         indir, "S1.circexplorer2.bed")]
+        rc, sout, serr = run_cmd(common_py)
+        assert rc == 0, sout + serr
+        assert sorted(sout.strip().splitlines()) == [
+            "chr1\t10\t90\t.",
+            "chr1\t520\t719\t.",
+            "chr1\t600\t800\t+",
+        ], sout
+
+
+def test_aggregate_helpers_normalize_and_consensus_support():
+    """D3: execute aggregate_helpers.R directly (unit + fail-closed)."""
+    helpers_r = os.path.join(REPO, "scripts", "aggregate_helpers.R")
+    assert os.path.isfile(helpers_r), helpers_r
+    r_code = """
+source("%s")
+vals <- normalize_strand(c("+", "-", ".", "x", "NA", "?", " + ", " - ",
+                           "   ", "", NA_character_))
+expected <- c("+", "-", ".", ".", ".", ".", "+", "-", ".", ".", ".")
+stopifnot(identical(vals, expected))
+stopifnot(!anyNA(vals))
+ok <- data.frame(chr = "chr1", start = 1L, end = 2L, strand = "+",
+                 gene = "G1", tool = "A,B", count = 1.5, sample = "S1")
+stopifnot(isTRUE(assert_consensus_support(ok)))
+stopifnot(isTRUE(assert_consensus_support(ok[0, , drop = FALSE])))
+expect_err <- function(expr, pattern) {
+  msg <- tryCatch({ force(expr); NULL }, error = function(e) conditionMessage(e))
+  if (is.null(msg)) stop("expected error containing: ", pattern)
+  if (!grepl(pattern, msg, fixed = TRUE)) {
+    stop("error '", msg, "' does not contain '", pattern, "'")
+  }
+  msg
+}
+expect_err(assert_consensus_support(transform(ok, tool = "A")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "A,A")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "A, A ")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(ok[, setdiff(names(ok), "tool")]),
+           "no tool column")
+msg <- expect_err(assert_consensus_support(transform(ok, tool = "A")),
+                  "chr1:1:2:+")
+cat("HELPERS_OK\\n")
+""" % helpers_r.replace("\\", "\\\\").replace('"', '\\"')
+    with tempfile.TemporaryDirectory() as td:
+        script = os.path.join(td, "helpers_test.R")
+        write_file(script, r_code)
+        rc, out, err = run_cmd([rscript(), script])
+        assert rc == 0, out + err
+        assert "HELPERS_OK" in out, out
+
+
+def test_aggregate_common_output_ncol_guard():
+    """D3: a fake common.py emitting <4 columns must fail closed."""
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": ["chr1\t520\t719\t+\t1"],
+            "find_circ": ["chr1\t520\t719\t+\t1"],
+        })
+        fake_common = os.path.join(td, "fake_common3.sh")
+        write_file(fake_common,
+                   "#!/usr/bin/env bash\n"
+                   "printf 'chr1\\t520\\t719\\n'\n")
+        chmod_x(fake_common)
+        stale = os.path.join(outdir, "S1.aggr.txt")
+        write_file(stale, "stale\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, GTF, fake_common, "S1"
+        ])
+        assert rc != 0, out + err
+        assert "common.py output has fewer than 4 columns" in err, err
+        assert not os.path.exists(stale), "stale aggregate must be removed"
+
+
 def test_env_pins_and_static_guards():
     env_dir = os.path.join(REPO, "envs")
     yaml_files = sorted(f for f in os.listdir(env_dir)
@@ -858,6 +1022,21 @@ def test_env_pins_and_static_guards():
     assert "ov <- ov[ovp_len > 0L]" in agg_text
     assert '"-t", "2", "-d", "0"' in agg_text
     assert "all.x = TRUE, all.y = FALSE" in agg_text
+    # Shared helper file is sourced and the consensus-support invariant is
+    # wired into aggregate_beds.R (unit-tested in
+    # test_aggregate_helpers_normalize_and_consensus_support).
+    helpers_path = os.path.join(REPO, "scripts", "aggregate_helpers.R")
+    assert os.path.isfile(helpers_path), helpers_path
+    with open(helpers_path) as handle:
+        helpers_text = handle.read()
+    assert "normalize_strand <- function" in helpers_text
+    assert "assert_consensus_support <- function" in helpers_text
+    assert "source(helpers_file)" in agg_text
+    assert "assert_consensus_support(rv)" in agg_text
+    assert "normalize_strand <- function" not in agg_text
+    with open(os.path.join(REPO, "rules", "aggregation.oxoflow")) as handle:
+        agg_rule_text = handle.read()
+    assert '"scripts/aggregate_helpers.R"' in agg_rule_text
     with open(AGG_DATASET_R) as handle:
         ds_text = handle.read()
     assert "four_methods" not in ds_text
@@ -973,6 +1152,9 @@ def main():
         test_report_escaping_deterministic_key_and_top20,
         test_aggregate_opposite_strand_does_not_form_consensus,
         test_hg38_ref_fixture_uses_ucsc_zero_based_coordinates,
+        test_aggregate_unknown_strand_normalization_and_gene,
+        test_aggregate_helpers_normalize_and_consensus_support,
+        test_aggregate_common_output_ncol_guard,
         test_common_python_branches_and_multi_record_callers,
         test_env_pins_and_static_guards,
         test_script_usage_and_missing_file_branches,

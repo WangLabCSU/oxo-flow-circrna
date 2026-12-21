@@ -78,7 +78,11 @@ missing declared reference inputs as blocking errors during dry-run, so
 The offline suite runs three files: `test_scientific.py` (existing scientific
 contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
 chromosome policy, clamped host-gene overlap, count semantics, tool provenance,
-strand-aware consensus including the opposite-strand no-consensus case,
+strand-aware consensus including the opposite-strand no-consensus case and
+the typed `BedEntry` Python API composition/ambiguity guards, unknown/NA/
+whitespace strand normalization and gene annotation through
+`aggregate_beds.R`, direct helper tests for the R `normalize_strand` /
+`assert_consensus_support` invariants, a fake <4-column `common.py` guard,
 CIRCexplorer2 0-based reference fixture coordinates, report
 escaping/reproducibility, stale-output/failure behavior, env pins and
 static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
@@ -151,7 +155,13 @@ deliberately pins `-d 0` to keep consensus exact and avoid silent locus drift.
 `METHOD=PATH` (an existing bare path wins over this parsing, so paths containing
 `=` work when they exist). Normalized caller BED column 4 is the circular RNA
 strand (unknown/non-strand values become `.`); the script's headerless output
-is `chr`, `start`, `end`, `strand`. Legacy merged-file/stdin invocations
+is `chr`, `start`, `end`, `strand`. Python API: `parse_bed_entry()` returns a
+typed `BedEntry(chromosome, start, end, strand)` named tuple; it can be passed
+directly to `find_common_entries()` with strand preserved (unlabeled entries
+use method `default`). `find_common_entries()` also accepts 5-tuples
+`(chr, start, end, strand, method)` and legacy 3-/4-tuples (strand `.`; the
+4th field is a method label); a plain 4-tuple carrying a strand token in
+field 4 is rejected as ambiguous. Legacy merged-file/stdin invocations
 (`cat *.bed | python common.py -t 2`, `python common.py merged.bed -t 2`) now
 carry a single method (`stdin` or the file basename) and yield no loci at the
 default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use

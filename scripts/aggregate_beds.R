@@ -19,6 +19,25 @@
 
 library(data.table)
 
+# Shared helpers (normalize_strand, assert_consensus_support) live in a
+# separate file so the offline tests can execute them directly.
+script_dir <- local({
+    ca <- commandArgs(trailingOnly = FALSE)
+    file_arg <- grep("^--file=", ca, value = TRUE)
+    if (length(file_arg) > 0L) {
+        dirname(normalizePath(sub("^--file=", "", file_arg[[1L]]),
+                              mustWork = FALSE))
+    } else {
+        "scripts"
+    }
+})
+helpers_file <- file.path(script_dir, "aggregate_helpers.R")
+if (!file.exists(helpers_file)) {
+    stop("aggregate_helpers.R not found next to aggregate_beds.R: ",
+         helpers_file)
+}
+source(helpers_file)
+
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 2) {
     stop("Usage: Rscript aggregate_beds.R <input_dir> <output_dir> [gtf_file] [common_py] [sample]")
@@ -138,12 +157,6 @@ write_aggr <- function(dt, sample) {
 write_empty_aggr <- function(sample, reason) {
     message("    ", reason, " for ", sample, " — writing an explicit zero-call aggregate")
     write_aggr(empty_aggr(sample), sample)
-}
-
-normalize_strand <- function(x) {
-    x <- trimws(as.character(x))
-    x[is.na(x) | !(x %in% c("+", "-", "."))] <- "."
-    x
 }
 
 read_method_bed <- function(m, f) {
@@ -310,14 +323,7 @@ aggr_circRNA_beds <- function(sample, methods) {
                      by = .(chr, start, end, strand, gene)]
     # Fail-closed invariant: every emitted consensus row must be supported by
     # at least two DISTINCT methods on its own strand.
-    n_tools <- lengths(strsplit(rv$tool, ",", fixed = TRUE))
-    if (any(n_tools < 2L)) {
-        bad <- rv[n_tools < 2L]
-        stop("Internal error: consensus row emitted with fewer than 2 ",
-             "distinct methods: ",
-             paste(bad$chr, bad$start, bad$end, bad$strand,
-                   sep = ":", collapse = ", "))
-    }
+    assert_consensus_support(rv)
     rv$sample <- sample
     setorder(rv, chr, start, end, strand, gene)
     setcolorder(rv, c("chr", "start", "end", "strand", "gene",

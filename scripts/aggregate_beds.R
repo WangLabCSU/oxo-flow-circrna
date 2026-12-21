@@ -3,12 +3,14 @@
 # Usage: Rscript aggregate_beds.R <input_dir> <output_dir> [gtf_file] [common_py] [sample] [chrom_filter]
 # If sample is provided, only process that sample; otherwise process all samples
 #
-# Ensemble rule (documented in README): a locus is reported when it is
-# supported by at least two DISTINCT caller methods (CIRI, CIRCexplorer2,
-# find_circ, circRNA_finder). Multiple records from the same caller count
-# once, and no per-caller read-count threshold is applied: two methods with
-# count 1 each are a valid consensus. Loci without a GTF gene overlap are
-# retained and annotated with gene "." (not dropped).
+# Ensemble rule (documented in README): a locus is keyed by chromosome,
+# start, end AND strand and is reported when it is supported by at least two
+# DISTINCT caller methods (CIRI, CIRCexplorer2, find_circ, circRNA_finder) on
+# that same strand. Multiple records from the same caller count once, and no
+# per-caller read-count threshold is applied: two methods with count 1 each
+# are a valid consensus. Opposite-strand calls at identical coordinates are
+# distinct loci and never form a consensus together. Loci without a GTF gene
+# overlap are retained and annotated with gene "." (not dropped).
 #
 # chrom_filter (optional; empty/unset by default) is a comma-separated
 # chromosome allowlist. When unset, all contigs present in the caller BEDs
@@ -138,6 +140,12 @@ write_empty_aggr <- function(sample, reason) {
     write_aggr(empty_aggr(sample), sample)
 }
 
+normalize_strand <- function(x) {
+    x <- trimws(as.character(x))
+    x[is.na(x) | !(x %in% c("+", "-", "."))] <- "."
+    x
+}
+
 read_method_bed <- function(m, f) {
     size <- file.info(f)$size
     if (is.na(size)) stop("Cannot stat BED file: ", f)
@@ -175,6 +183,11 @@ aggr_circRNA_beds <- function(sample, methods) {
 
     message("  Processing ", sample, "...")
     labels <- methods[available]
+    # Validate/read every available caller BED up front so a malformed BED
+    # fails closed even when the consensus set is empty (e.g. opposite-strand
+    # calls or a short BED missing its strand/count columns).
+    bed_list <- lapply(labels, function(m) read_method_bed(m, bed_files[[m]]))
+    bed_list <- Filter(Negate(is.null), bed_list)
     specs <- paste0(labels, "=", bed_files[available])
     common_file <- file.path(OutDir, paste0(sample, ".common.txt"))
     unlink(common_file)
@@ -207,10 +220,11 @@ aggr_circRNA_beds <- function(sample, methods) {
         write_empty_aggr(sample, "No common circRNAs")
         return(invisible(NULL))
     }
-    if (ncol(bed_common) < 3) {
-        stop("common.py output has fewer than 3 columns for sample ", sample)
+    if (ncol(bed_common) < 4) {
+        stop("common.py output has fewer than 4 columns for sample ", sample)
     }
-    colnames(bed_common)[1:3] <- c("chr", "start", "end")
+    colnames(bed_common)[1:4] <- c("chr", "start", "end", "strand")
+    bed_common[, strand := normalize_strand(strand)]
     if (!is.null(chrom_filter)) {
         bed_common <- bed_common[chr %in% chrom_filter]
         if (nrow(bed_common) == 0) {
@@ -219,8 +233,6 @@ aggr_circRNA_beds <- function(sample, methods) {
         }
     }
 
-    bed_list <- lapply(labels, function(m) read_method_bed(m, bed_files[[m]]))
-    bed_list <- Filter(Negate(is.null), bed_list)
     if (length(bed_list) == 0) {
         write_empty_aggr(sample, "No caller BED data")
         return(invisible(NULL))
@@ -232,6 +244,7 @@ aggr_circRNA_beds <- function(sample, methods) {
     }
 
     colnames(bed_dt) <- c("chr", "start", "end", "strand", "count", "tool")
+    bed_dt[, strand := normalize_strand(strand)]
     bed_dt <- bed_dt[!is.na(count)]
     if (!is.null(chrom_filter)) {
         bed_dt <- bed_dt[chr %in% chrom_filter]
@@ -241,8 +254,11 @@ aggr_circRNA_beds <- function(sample, methods) {
         return(invisible(NULL))
     }
 
-    bed_dt[, id := paste(chr, start, end, sep = "-")]
-    bed_common[, id := paste(chr, start, end, sep = "-")]
+    # Locus identity includes strand: opposite-strand calls at identical
+    # coordinates are different loci and must never be merged into a
+    # cross-strand "consensus".
+    bed_dt[, id := paste(chr, start, end, strand, sep = ":")]
+    bed_common[, id := paste(chr, start, end, strand, sep = ":")]
 
     # Annotate each consensus locus with the GTF gene sharing the largest
     # base-pair intersection. Coordinate systems differ: BED columns 2-3 are
@@ -292,6 +308,16 @@ aggr_circRNA_beds <- function(sample, methods) {
                                        collapse = ","),
                          count = mean(count, na.rm = TRUE)),
                      by = .(chr, start, end, strand, gene)]
+    # Fail-closed invariant: every emitted consensus row must be supported by
+    # at least two DISTINCT methods on its own strand.
+    n_tools <- lengths(strsplit(rv$tool, ",", fixed = TRUE))
+    if (any(n_tools < 2L)) {
+        bad <- rv[n_tools < 2L]
+        stop("Internal error: consensus row emitted with fewer than 2 ",
+             "distinct methods: ",
+             paste(bad$chr, bad$start, bad$end, bad$strand,
+                   sep = ":", collapse = ", "))
+    }
     rv$sample <- sample
     setorder(rv, chr, start, end, strand, gene)
     setcolorder(rv, c("chr", "start", "end", "strand", "gene",

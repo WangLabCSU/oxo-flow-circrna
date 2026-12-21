@@ -1,5 +1,6 @@
 # Aggregation Module - Ensemble circRNA calls
-# Requires >=2 distinct caller methods per locus (all four caller BEDs are inputs)
+# Requires >=2 distinct caller methods per strand-specific locus
+# (chromosome, start, end, strand; all four caller BEDs are inputs)
 # Intergenic loci (no GTF overlap) are retained with gene "."; no default
 # chromosome filter (optional config chrom_filter allowlist is passed through).
 
@@ -10,7 +11,9 @@ version = "1.0.0"
 # === Aggregate circRNAs per sample ===
 # All four caller BEDs are declared inputs; failed callers fail their rule and
 # completed zero-call callers contribute empty BEDs. A locus needs >=2
-# distinct methods; a sample with no consensus gets a header-only aggregate.
+# distinct methods on the same strand; opposite-strand calls at identical
+# coordinates are distinct loci. A sample with no consensus gets a
+# header-only aggregate.
 [[rules]]
 name = "aggregate"
 input = [
@@ -25,7 +28,7 @@ input = [
 output = ["results/{sample}.aggr.txt"]
 threads = 2
 memory = "8G"
-description = "Aggregate circRNA calls (requires >=2 distinct caller methods)"
+description = "Aggregate circRNA calls (requires >=2 distinct caller methods on the same strand)"
 shell = """
 set -euo pipefail
 rm -f {output[0]} results/{sample}_aggregate.log

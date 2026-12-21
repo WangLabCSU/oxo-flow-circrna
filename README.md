@@ -78,7 +78,9 @@ missing declared reference inputs as blocking errors during dry-run, so
 The offline suite runs three files: `test_scientific.py` (existing scientific
 contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
 chromosome policy, clamped host-gene overlap, count semantics, tool provenance,
-report escaping/reproducibility, stale-output/failure behavior, env pins and
+strand-aware consensus including the opposite-strand no-consensus case,
+CIRCexplorer2 0-based reference fixture coordinates, report
+escaping/reproducibility, stale-output/failure behavior, env pins and
 static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
 shell expanded and executed with deterministic stubs and real `Rscript`,
 covering success, legitimate zero-result, tool-crash, missing-output and stale
@@ -107,9 +109,12 @@ aggregate_dataset.R).
 ## Features
 
 - **4 detection methods**: CIRIquant, CIRCexplorer2, find_circ, circRNA_finder
-- **Ensemble aggregation**: High-confidence calls supported by >=2 distinct methods
-  (no read-count threshold; duplicate records from one caller count once), with
-  actual per-locus caller support preserved and intergenic loci retained
+  (circRNA_finder STAR flags follow upstream `runStar.pl`: 1 Mb intron cap,
+  0.02 max mismatch fraction, and two-pass mode)
+- **Ensemble aggregation**: High-confidence calls on the same strand supported
+  by >=2 distinct methods (no read-count threshold; duplicate records from one
+  caller count once), with actual per-locus caller support preserved and
+  intergenic loci retained
 - **Auto-built indexes**: BWA, Bowtie2, STAR, HISAT2 indexes built automatically on first run
 - **Explicit failure semantics**: a crashed caller fails its rule; completed
   zero-call callers emit an empty BED and contribute no loci
@@ -119,27 +124,34 @@ aggregate_dataset.R).
 
 ### Ensemble definition
 
-A circRNA locus (chromosome, start, end) enters `results/{sample}.aggr.txt` when
-at least **two distinct caller methods** (CIRI, CIRCexplorer2, find_circ,
-circRNA_finder) call that locus. Multiple records from the same caller count as
-one method, and there is no per-caller read-count threshold: two distinct
-methods each calling the locus with count 1 qualify. A sample with no consensus
-loci gets an explicit header-only `.aggr.txt` (zero circRNAs); `aggregate_dataset`
-keeps every sample from `samples_list` as a matrix column, zero-filling samples
-with no calls (including when all samples have zero calls).
+A circRNA locus (chromosome, start, end **and strand**) enters
+`results/{sample}.aggr.txt` when at least **two distinct caller methods**
+(CIRI, CIRCexplorer2, find_circ, circRNA_finder) call that locus on the same
+strand. Multiple records from the same caller count as one method, and there
+is no per-caller read-count threshold: two distinct methods each calling the
+locus with count 1 qualify. Opposite-strand calls at identical coordinates are
+distinct loci and never form a cross-strand consensus (which would emit rows
+supported by only one method per strand); unknown strand values normalize to
+`.`. A sample with no consensus loci gets an explicit header-only `.aggr.txt`
+(zero circRNAs); `aggregate_dataset` keeps every sample from `samples_list`
+as a matrix column, zero-filling samples with no calls (including when all
+samples have zero calls).
 
 **Exact-coordinate consensus constraint:** aggregation invokes
 `scripts/common.py` with `-t 2 -d 0`. Calls from different methods form a
-consensus only when chromosome, start, and end match **exactly**; any 1-bp
-coordinate difference keeps them as separate loci and therefore yields no
-consensus. The workflow applies no fuzzy/tolerance merging. `common.py`
-accepts `--deviation N` (N >= 0) as an explicit CLI diagnostic tolerance,
-applied independently to start and end (`abs(delta) <= N`), but aggregation
+consensus only when chromosome, strand, start, and end match **exactly**; any
+1-bp coordinate difference or strand mismatch keeps them as separate loci and
+therefore yields no consensus. The workflow applies no fuzzy/tolerance
+merging. `common.py` accepts `--deviation N` (N >= 0) as an explicit CLI
+diagnostic tolerance, applied independently to start and end
+(`abs(delta) <= N`); strand must still match exactly, and aggregation
 deliberately pins `-d 0` to keep consensus exact and avoid silent locus drift.
 
 `scripts/common.py` CLI compatibility: the caller-labelled input form is
 `METHOD=PATH` (an existing bare path wins over this parsing, so paths containing
-`=` work when they exist). Legacy merged-file/stdin invocations
+`=` work when they exist). Normalized caller BED column 4 is the circular RNA
+strand (unknown/non-strand values become `.`); the script's headerless output
+is `chr`, `start`, `end`, `strand`. Legacy merged-file/stdin invocations
 (`cat *.bed | python common.py -t 2`, `python common.py merged.bed -t 2`) now
 carry a single method (`stdin` or the file basename) and yield no loci at the
 default `-t 2`; pass per-caller `METHOD=PATH` inputs for consensus (or use
@@ -196,7 +208,9 @@ Set `reference_dir = "./reference"` in `circrna.oxoflow` (or point it at your ow
 
 **Genome-build note (hg38 hardcoded by design):** CIRCexplorer2's annotation
 step consumes `hg38_ref.txt` at the literal path `reference_dir/hg38_ref.txt`
-(11-field UCSC-ref format, generated by upstream's `fetch_ucsc.py hg38`), and
+(11-field UCSC genePred format: `txStart`/`cdsStart`/exon starts are 0-based,
+`txEnd`/`cdsEnd`/exon ends are 0-based half-open; generated by upstream's
+`fetch_ucsc.py hg38`), and
 the per-sample CIRIquant config written by the `ciriquant` rule declares
 `name: hg38`. This port therefore assumes an hg38 reference — provide hg38
 FASTA/GTF and the `hg38_ref.txt` fetched with `fetch_ucsc.py hg38`. Other
@@ -271,7 +285,7 @@ FASTQ → fastp → [4 callers in parallel] → aggregate → report
 Callers are independent. All four caller BED files are declared inputs; a
 caller that crashes fails its rule, while a completed zero-call caller emits an
 empty BED. Aggregation requires calls from at least two distinct methods per
-locus.
+strand-specific locus (chromosome, start, end, strand).
 
 ## Requirements
 
@@ -315,7 +329,7 @@ A caller that crashes fails its rule and is not masked as an empty BED; inspect
 the caller log under `results/{sample}.XXX/` and the rule log. A caller that
 completes legitimately with zero calls writes an empty BED and contributes no
 loci. Aggregation requires at least two distinct caller methods to support a
-locus; at least two caller BED files must be present.
+same-strand locus; at least two caller BED files must be present.
 
 ## Custom Indexes
 

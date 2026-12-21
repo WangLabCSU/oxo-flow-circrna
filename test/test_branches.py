@@ -484,7 +484,17 @@ esac
             assert handle.read() == "chr1\t100\t200\t+\t9\n"
         flog = read_log(log)
         assert "STAR|" in flog and "postProcess|" in flog
-        assert "--chimSegmentMin 20" in flog
+        # Expanded STAR command must match upstream circRNA_finder
+        # runStar.pl defaults (1 Mb intron cap, 0.02 relative mismatch,
+        # two-pass mode), not the earlier port deviations.
+        for flag in ["--chimSegmentMin 20", "--chimScoreMin 1",
+                     "--alignIntronMax 1000000",
+                     "--outFilterMismatchNoverReadLmax 0.02",
+                     "--alignTranscriptsPerReadNmax 100000",
+                     "--twopassMode Basic", "--outFilterMultimapNmax 2"]:
+            assert flag in flog, (flag, flog)
+        assert "--alignIntronMax 100000 " not in flog, flog
+        assert "--outFilterMismatchNmax" not in flog, flog
 
         for mode in ["nojunction", "emptyjunction"]:
             write_file(out_bed, "stale\n")

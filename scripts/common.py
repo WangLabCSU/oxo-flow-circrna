@@ -6,12 +6,21 @@ A locus is reported only when it is supported by at least ``--count-threshold``
 DISTINCT methods (default: 2). Multiple records from the same method never
 increase the method count for a locus.
 
+A locus is keyed by chromosome, start, end AND strand. All four callers
+(CIRIquant, CIRCexplorer2, find_circ, circRNA_finder) report the circular
+RNA's strand in column 4 of the normalized caller BED files. Opposite-strand
+calls at identical coordinates are therefore distinct loci and never form a
+cross-strand "consensus" (which would otherwise emit rows with a single
+supporting method).
+
 Coordinates match EXACTLY by default (``-d 0``): a cluster requires the same
-chromosome and identical start and end coordinates. ``aggregate_beds.R``
-deliberately invokes this script with ``-t 2 -d 0`` so consensus never merges
-nearby loci. ``--deviation N`` (N >= 0) is an explicit opt-in tolerance applied
-independently to start and end (``abs(delta) <= N``); the cluster's
-representative coordinates are those of its first-seen record.
+chromosome, strand and identical start and end coordinates.
+``aggregate_beds.R`` deliberately invokes this script with ``-t 2 -d 0`` so
+consensus never merges nearby loci. ``--deviation N`` (N >= 0) is an explicit
+opt-in tolerance applied independently to start and end (``abs(delta) <= N``);
+strand must still match exactly. The cluster's representative coordinates and
+strand are those of its first-seen record. Unknown strand values normalize to
+``"."`` and only match other ``"."`` calls.
 
 Usage:
     python common.py -t 2 -d 0 \
@@ -24,15 +33,30 @@ METHOD=PATH parsing). "-" reads stdin under the method name "stdin".
 Legacy merged-file/stdin invocations carry one method and yield no loci at
 the default -t 2; pass per-caller METHOD=PATH inputs for consensus, or use
 "-t 1" if unlabeled input is intended.
+
+Output is headerless tab-separated: chromosome, start, end, strand.
 """
 
 import argparse
 import os
 import sys
 
+STRANDS = ("+", "-", ".")
+
+
+def normalize_strand(value):
+    """Return '+', '-' or '.'; unknown/missing strand values become '.'."""
+    strand = (value or "").strip()
+    return strand if strand in STRANDS else "."
+
 
 def parse_bed_entry(line):
-    """Parse BED entry to extract chromosome, start, end."""
+    """Parse a normalized caller BED row into (chr, start, end, strand).
+
+    Caller BED files in this workflow carry the circular RNA strand in column
+    4. Rows with fewer than 4 columns (or a non-strand column 4) get the
+    unknown strand ``"."``.
+    """
     parts = line.strip().split('\t')
     if len(parts) < 3:
         return None
@@ -42,7 +66,30 @@ def parse_bed_entry(line):
         end = int(parts[2])
     except ValueError:
         return None
-    return (chromosome, start, end)
+    strand = normalize_strand(parts[3]) if len(parts) >= 4 else "."
+    return (chromosome, start, end, strand)
+
+
+def _unpack_entry(entry):
+    """Return (chr, start, end, strand, method) from a supported entry shape.
+
+    Supported shapes:
+      3-tuple: (chr, start, end)                 -> strand ".", method "default"
+      4-tuple: (chr, start, end, method)         -> strand "." (legacy API)
+      5-tuple: (chr, start, end, strand, method) -> strand normalized
+    """
+    if len(entry) == 3:
+        chromosome, start, end = entry
+        return (chromosome, start, end, ".", "default")
+    if len(entry) == 4:
+        chromosome, start, end, method = entry
+        return (chromosome, start, end, ".", method)
+    if len(entry) == 5:
+        chromosome, start, end, strand, method = entry
+        return (chromosome, start, end, normalize_strand(strand), method)
+    raise ValueError(
+        "bed entry must be a 3-, 4- or 5-tuple, got %d items" % len(entry)
+    )
 
 
 def find_common_entries(bed_entries, deviation=0, count_threshold=2):
@@ -50,33 +97,33 @@ def find_common_entries(bed_entries, deviation=0, count_threshold=2):
     Find circRNA loci supported by at least count_threshold DISTINCT methods.
 
     Args:
-        bed_entries: iterable of (chr, start, end, method) tuples. A 3-tuple
-            is accepted for backwards compatibility and treated as method
-            "default", which can never supply more than one method.
+        bed_entries: iterable of (chr, start, end, strand, method) tuples.
+            A 4-tuple is accepted for backwards compatibility as
+            (chr, start, end, method) with strand "."; a 3-tuple is treated
+            as method "default" with strand "." and can never supply more
+            than one method. Strand is part of the locus key and must match
+            exactly even when deviation > 0.
         deviation: Allowed position deviation in bp, applied independently to
             start and end (abs(delta) <= deviation). Must be >= 0; 0 requires
             exact coordinates.
         count_threshold: Minimum number of distinct methods
 
     Returns:
-        List of representative (chr, start, end) tuples, in first-seen order.
+        List of representative (chr, start, end, strand) tuples, in first-seen
+        order.
     """
     if deviation < 0:
         raise ValueError("deviation must be >= 0")
-    clusters = []  # dicts: rep=(chr, start, end), methods=set(method IDs)
+    clusters = []  # dicts: rep=(chr, start, end, strand), methods=set(method IDs)
     for entry in bed_entries:
         if entry is None:
             continue
-        if len(entry) == 3:
-            chromosome, start, end = entry
-            method = "default"
-        else:
-            chromosome, start, end, method = entry
+        chromosome, start, end, strand, method = _unpack_entry(entry)
 
         matched = False
         for cluster in clusters:
             rep = cluster['rep']
-            if chromosome == rep[0] and \
+            if chromosome == rep[0] and strand == rep[3] and \
                     abs(start - rep[1]) <= deviation and \
                     abs(end - rep[2]) <= deviation:
                 cluster['methods'].add(method)
@@ -84,7 +131,7 @@ def find_common_entries(bed_entries, deviation=0, count_threshold=2):
                 break
         if not matched:
             clusters.append({
-                'rep': (chromosome, start, end),
+                'rep': (chromosome, start, end, strand),
                 'methods': {method},
             })
 
@@ -153,7 +200,7 @@ def main():
                 entry = parse_bed_entry(line)
                 if entry:
                     bed_entries.append(
-                        (entry[0], entry[1], entry[2], method)
+                        (entry[0], entry[1], entry[2], entry[3], method)
                     )
         finally:
             if close:

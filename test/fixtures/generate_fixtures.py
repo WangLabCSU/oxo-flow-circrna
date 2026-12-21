@@ -62,11 +62,17 @@ def build_reference():
         # chrom strand txStart txEnd cdsStart cdsEnd exonCount
         # starts, ends, (parse_ref reads [0:4], [9], [10] — a bare
         # 4-field line raised IndexError at line.split()[9] live).
-        starts = ",".join(str(s) for s, _ in EXONS) + ","
+        # UCSC genePred coordinates: txStart, cdsStart and exon starts are
+        # 0-based; txEnd, cdsEnd and exon ends are 0-based half-open (i.e.
+        # equal to the 1-based inclusive GTF end). EXONS above are 1-based
+        # inclusive GTF coordinates, so starts are shifted by -1.
+        starts = ",".join(str(s - 1) for s, _ in EXONS) + ","
         ends = ",".join(str(e) for _, e in EXONS) + ","
+        tx_start = EXONS[0][0] - 1
+        tx_end = EXONS[-1][1]
         f.write(
-            f"G1\tG1_t1\tchr1\t+\t100\t850\t100\t850\t{len(EXONS)}\t"
-            f"{starts}\t{ends}\n"
+            f"G1\tG1_t1\tchr1\t+\t{tx_start}\t{tx_end}\t{tx_start}\t"
+            f"{tx_end}\t{len(EXONS)}\t{starts}\t{ends}\n"
         )
     return chr1, chr2
 

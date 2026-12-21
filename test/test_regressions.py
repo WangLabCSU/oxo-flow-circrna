@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_scientific import (  # noqa: E402
     REPO, COMMON_PY, AGG_BEDS_R, AGG_DATASET_R, REPORT_R, GTF,
-    AGGR_HEADER, run_cmd, rscript, write_file, write_bed,
+    AGGR_HEADER, run_cmd, rscript, write_file, write_bed, chmod_x,
     make_aggregate_input, aggr_data_lines, extract_shells,
 )
 
@@ -560,16 +560,191 @@ def test_report_escaping_deterministic_key_and_top20():
         assert not os.path.exists(stale)
 
 
+def test_aggregate_opposite_strand_does_not_form_consensus():
+    """Audit reproduction: opposite-strand callers must never form a consensus.
+
+    Before the strand-key fix this emitted two rows at chr1:99-200 (one per
+    strand), each with only ONE tool, while claiming >=2-method consensus.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+
+        # Exact audit reproduction: 7-column CIRI '+' and CIRCexplorer2 '-'.
+        make_aggregate_input(indir, "S1", {
+            "CIRI": ["chr1\t99\t200\t+\t0\t.\t5"],
+            "circexplorer2": ["chr1\t99\t200\t-\t3"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        lines, data = aggr_data_lines(outdir, "S1")
+        assert lines[0].split("\t") == AGGR_HEADER, lines
+        assert data == [], data
+
+        # common.py agrees: opposite strands are distinct loci.
+        rc, sout, serr = run_cmd([
+            sys.executable, COMMON_PY, "-t", "2", "-d", "0",
+            "CIRI=" + os.path.join(indir, "S1.CIRI.bed"),
+            "circexplorer2=" + os.path.join(indir, "S1.circexplorer2.bed"),
+        ])
+        assert rc == 0 and sout.strip() == "", (sout, serr)
+
+        # A second minus-strand caller forms a minus-strand consensus only;
+        # the lone plus-strand CIRI call is not emitted.
+        make_aggregate_input(indir, "S2", {
+            "CIRI": ["chr1\t99\t200\t+\t0\t.\t5"],
+            "circexplorer2": ["chr1\t99\t200\t-\t3"],
+            "find_circ": ["chr1\t99\t200\t-\t4"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S2")
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S2")
+        assert len(rows) == 1, rows
+        row = rows[0]
+        assert (row["chr"], row["start"], row["end"], row["strand"]) == (
+            "chr1", "99", "200", "-"), row
+        assert row["gene"] == "G1", row
+        assert row["tool"].split(",") == [
+            "circexplorer2", "find_circ"], row
+        assert abs(float(row["count"]) - 3.5) < 1e-9, row
+
+        # With two callers on each strand, both strands get independent
+        # consensus rows with strand-specific caller lists and counts.
+        make_aggregate_input(indir, "S3", {
+            "CIRI": ["chr1\t99\t200\t+\t0\t.\t5"],
+            "circRNA_finder": ["chr1\t99\t200\t+\t7"],
+            "circexplorer2": ["chr1\t99\t200\t-\t3"],
+            "find_circ": ["chr1\t99\t200\t-\t4"],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S3")
+        assert rc == 0, out + err
+        _h, rows = read_rows(outdir, "S3")
+        assert len(rows) == 2, rows
+        by_strand = {r["strand"]: r for r in rows}
+        assert set(by_strand) == {"+", "-"}, rows
+        plus, minus = by_strand["+"], by_strand["-"]
+        assert plus["tool"].split(",") == ["CIRI", "circRNA_finder"], plus
+        assert abs(float(plus["count"]) - 6.0) < 1e-9, plus
+        assert minus["tool"].split(",") == [
+            "circexplorer2", "find_circ"], minus
+        assert abs(float(minus["count"]) - 3.5) < 1e-9, minus
+        for r in rows:
+            assert r["gene"] == "G1", r
+            assert len(set(r["tool"].split(","))) >= 2, r
+
+        # Downstream consumers keep the two opposite-strand loci distinct:
+        # aggregate_dataset keys by gene:strand:chr:start:end and the report
+        # groups by the same stable locus key.
+        ds_out = os.path.join(td, "ds")
+        os.makedirs(ds_out)
+        rc, out, err = run_cmd([
+            rscript(), AGG_DATASET_R, outdir, ds_out, "S1,S2,S3"
+        ])
+        assert rc == 0, out + err
+        with gzip.open(os.path.join(ds_out, "out_circRNA.tsv.gz"), "rb") as fh:
+            ds_lines = [ln for ln in fh.read().decode("utf-8").splitlines()
+                        if ln.strip()]
+        assert len(ds_lines) == 3, ds_lines  # header + 2 strand loci
+        ds_header = ds_lines[0].split("\t")
+        ds_rows = {}
+        for i in range(1, len(ds_lines)):
+            row = dict(zip(ds_header, ds_lines[i].split("\t")))
+            ds_rows[(row["gene"], row["strand"], row["chrom"])] = row
+        plus_ds = ds_rows[("G1", "+", "chr1")]
+        minus_ds = ds_rows[("G1", "-", "chr1")]
+        assert plus_ds["tool"] == "CIRI,circRNA_finder", plus_ds
+        assert minus_ds["tool"] == "circexplorer2,find_circ", minus_ds
+        assert float(plus_ds["S3"]) == 6.0 and float(plus_ds["S2"]) == 0.0, plus_ds
+        assert abs(float(minus_ds["S2"]) - 3.5) < 1e-9, minus_ds
+        assert abs(float(minus_ds["S3"]) - 3.5) < 1e-9, minus_ds
+
+        report_path = os.path.join(td, "report.html")
+        rc, out, err = run_cmd([rscript(), REPORT_R, outdir, report_path])
+        assert rc == 0, out + err
+        with open(report_path) as fh:
+            report_html = fh.read()
+        assert "<td>+</td>" in report_html and "<td>-</td>" in report_html
+        assert "CIRI,circRNA_finder" in report_html
+        assert "circexplorer2,find_circ" in report_html
+
+
+def test_hg38_ref_fixture_uses_ucsc_zero_based_coordinates():
+    """CIRCexplorer2 ref must use 0-based starts / half-open ends."""
+    gtf_path = os.path.join(REPO, "test", "fixtures", "reference", "genes.gtf")
+    ref_path = os.path.join(
+        REPO, "test", "fixtures", "reference", "hg38_ref.txt")
+    gtf_exons = []
+    with open(gtf_path) as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            cols = line.rstrip("\n").split("\t")
+            if cols[2] == "exon":
+                gtf_exons.append((int(cols[3]), int(cols[4])))
+
+    with open(ref_path) as handle:
+        fields = handle.read().strip().split("\t")
+    assert len(fields) == 11, fields
+    tx_start, tx_end = int(fields[4]), int(fields[5])
+    starts = [int(x) for x in fields[9].rstrip(",").split(",")]
+    ends = [int(x) for x in fields[10].rstrip(",").split(",")]
+    assert len(starts) == len(ends) == len(gtf_exons), (starts, ends)
+    # UCSC genePred: starts are 0-based, ends are half-open (= 1-based GTF
+    # inclusive end). GTF EXONS are 1-based inclusive.
+    assert starts == [s - 1 for s, _ in gtf_exons]
+    assert ends == [e for _, e in gtf_exons]
+    assert tx_start == gtf_exons[0][0] - 1
+    assert tx_end == gtf_exons[-1][1]
+
+    # Boundary assertion: first exon is 0-based [99, 250), i.e. the 150 GTF
+    # bases 100..250. A BED interval starting at 0-based 99 corresponds to
+    # 1-based base 100 (aggregate_beds.R conversion start + 1).
+    assert (starts[0], ends[0]) == (99, 250)
+    assert ends[0] - starts[0] == gtf_exons[0][1] - gtf_exons[0][0] + 1
+    assert starts[0] + 1 == gtf_exons[0][0]
+
+    # The checked-in fixture must match generate_fixtures.py output.
+    gen_path = os.path.join(
+        REPO, "test", "fixtures", "generate_fixtures.py")
+    spec = importlib.util.spec_from_file_location(
+        "circrna_generate_fixtures", gen_path)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    old_ref = gen.REF
+    with tempfile.TemporaryDirectory() as td:
+        gen.REF = td
+        try:
+            gen.build_reference()
+        finally:
+            gen.REF = old_ref
+        with open(os.path.join(td, "hg38_ref.txt")) as handle:
+            generated_ref = handle.read()
+        with open(os.path.join(td, "genes.gtf")) as handle:
+            generated_gtf = handle.read()
+    with open(ref_path) as handle:
+        assert generated_ref == handle.read()
+    with open(gtf_path) as handle:
+        assert generated_gtf == handle.read()
+
+
 def test_common_python_branches_and_multi_record_callers():
     spec = importlib.util.spec_from_file_location("circrna_common", COMMON_PY)
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
     assert common.parse_bed_entry("chr1\t100") is None
     assert common.parse_bed_entry("chr1\tx\t200") is None
-    assert common.parse_bed_entry("chr1\t100\t200") == ("chr1", 100, 200)
+    assert common.parse_bed_entry("chr1\t100\t200") == (
+        "chr1", 100, 200, ".")
+    assert common.parse_bed_entry("chr1\t100\t200\t+\t5") == (
+        "chr1", 100, 200, "+")
+    # Unknown/non-strand column 4 values normalize to "." instead of leaking
+    # names or scores into the locus key.
+    assert common.parse_bed_entry("chr1\t100\t200\tname\t5") == (
+        "chr1", 100, 200, ".")
     assert common.find_common_entries([None], 0, 1) == []
     assert common.find_common_entries(
-        [("chr1", 1, 2)], 0, 1) == [("chr1", 1, 2)]
+        [("chr1", 1, 2)], 0, 1) == [("chr1", 1, 2, ".")]
     assert common.find_common_entries(
         [("chr1", 1, 2)], 0, 2) == []
     boundary = [
@@ -577,21 +752,52 @@ def test_common_python_branches_and_multi_record_callers():
         ("chr1", 102, 200, "toolB"),
     ]
     assert common.find_common_entries(boundary, 1, 2) == []
-    assert common.find_common_entries(boundary, 2, 2) == [("chr1", 100, 200)]
+    assert common.find_common_entries(boundary, 2, 2) == [
+        ("chr1", 100, 200, ".")]
     end_boundary = [
         ("chr1", 100, 200, "toolA"),
         ("chr1", 100, 202, "toolB"),
     ]
     assert common.find_common_entries(end_boundary, 1, 2) == []
     assert common.find_common_entries(end_boundary, 2, 2) == [
-        ("chr1", 100, 200)]
+        ("chr1", 100, 200, ".")]
     cross_boundary = [
         ("chr1", 100, 200, "toolA"),
         ("chr1", 101, 203, "toolB"),
     ]
     assert common.find_common_entries(cross_boundary, 2, 2) == []
     assert common.find_common_entries(cross_boundary, 3, 2) == [
-        ("chr1", 100, 200)]
+        ("chr1", 100, 200, ".")]
+
+    # 5-tuple strand normalization: invalid / NA / whitespace values become
+    # "." or the trimmed valid strand, and unknown never matches a known
+    # strand.
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "x", "toolA"),
+        ("chr1", 100, 200, "NA", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, ".")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, " + ", "toolA"),
+        ("chr1", 100, 200, "+", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, "+")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, " - ", "toolA"),
+        ("chr1", 100, 200, "-", "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, "-")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "x", "toolA"),
+        ("chr1", 100, 200, "+", "toolB"),
+    ], 0, 2) == []
+    # Invalid entry lengths fail closed with a clear message.
+    for bad in [("chr1", 100),
+                ("chr1", 100, 200, "+", "toolA", "extra")]:
+        try:
+            common.find_common_entries([bad], 0, 1)
+        except ValueError as exc:
+            assert "BedEntry or a 3-, 4- or 5-tuple" in str(exc), exc
+        else:
+            raise AssertionError(
+                "invalid bed entry length must be rejected: %r" % (bad,))
     try:
         common.find_common_entries([], -1, 2)
     except ValueError as exc:
@@ -623,7 +829,7 @@ def test_common_python_branches_and_multi_record_callers():
             stderr=subprocess.PIPE
         )
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.decode().strip() == "chr1\t5\t9"
+        assert proc.stdout.decode().strip() == "chr1\t5\t9\t+"
 
         bed_a = os.path.join(td, "A.bed")
         bed_b = os.path.join(td, "B.bed")
@@ -642,14 +848,148 @@ def test_common_python_branches_and_multi_record_callers():
             "A=" + bed_a, "B=" + bed_b
         ])
         assert rc == 0, err
-        assert out.strip().splitlines() == ["chr2\t300\t400"], out
+        assert out.strip().splitlines() == ["chr2\t300\t400\t+"], out
         rc, out, err = run_cmd([
             sys.executable, COMMON_PY, "-t", "2", "-d", "1",
             "A=" + bed_a, "B=" + bed_b
         ])
         assert rc == 0, err
         assert out.strip().splitlines() == [
-            "chr1\t100\t200", "chr2\t300\t400"], out
+            "chr1\t100\t200\t+", "chr2\t300\t400\t+"], out
+
+
+def test_aggregate_unknown_strand_normalization_and_gene():
+    """D2: invalid/NA/whitespace strands normalize to '.' through R.
+
+    Executed through scripts/aggregate_beds.R: raw invalid strand values
+    must not leak into the output, must match common.py's normalized locus
+    key, must keep GTF gene annotation on the normalized '.' locus, and
+    must form consensus only with other normalized-unknown callers.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "CIRI": [
+                "chr1\t520\t719\tx\t0\t.\t2",       # invalid -> "."
+                "chr1\t600\t800\t + \t0\t.\t7",     # whitespace '+' -> "+"
+                "chr1\t10\t90\t   \t0\t.\t5",       # whitespace-only -> "."
+            ],
+            "circexplorer2": [
+                "chr1\t520\t719\tNA\t4",            # NA -> "."
+                "chr1\t600\t800\t+\t3",
+                "chr1\t10\t90\t?\t3",               # unknown -> "."
+            ],
+            "find_circ": [
+                "chr1\t520\t719\t+\t10",            # lone '+' at 520: not emitted
+            ],
+        })
+        rc, out, err = run_aggregate2(indir, outdir, "S1")
+        assert rc == 0, out + err
+        _header, rows = read_rows(outdir, "S1")
+        assert len(rows) == 3, rows
+        by_locus = {(r["chr"], r["start"], r["end"]): r for r in rows}
+        expected = {
+            ("chr1", "10", "90"): (".", ".", 4.0),
+            ("chr1", "520", "719"): (".", "G1", 3.0),
+            ("chr1", "600", "800"): ("+", "G1", 5.0),
+        }
+        for key, (strand, gene, count) in expected.items():
+            row = by_locus[key]
+            assert row["strand"] == strand, (key, row)
+            assert row["gene"] == gene, (key, row)
+            assert row["tool"].split(",") == [
+                "CIRI", "circexplorer2"], (key, row)
+            assert abs(float(row["count"]) - count) < 1e-9, (key, row)
+        assert all(r["strand"] in ("+", "-", ".") for r in rows), rows
+        assert all("find_circ" not in r["tool"] for r in rows), rows
+        assert ("chr1", "520", "719") not in {
+            (r["chr"], r["start"], r["end"]) for r in rows
+            if r["strand"] == "+"}, rows
+
+        # common.py normalizes the same caller files to the same loci/strands.
+        common_py = [sys.executable, COMMON_PY, "-t", "2", "-d", "0",
+                     "CIRI=" + os.path.join(indir, "S1.CIRI.bed"),
+                     "circexplorer2=" + os.path.join(
+                         indir, "S1.circexplorer2.bed")]
+        rc, sout, serr = run_cmd(common_py)
+        assert rc == 0, sout + serr
+        assert sorted(sout.strip().splitlines()) == [
+            "chr1\t10\t90\t.",
+            "chr1\t520\t719\t.",
+            "chr1\t600\t800\t+",
+        ], sout
+
+
+def test_aggregate_helpers_normalize_and_consensus_support():
+    """D3: execute aggregate_helpers.R directly (unit + fail-closed)."""
+    helpers_r = os.path.join(REPO, "scripts", "aggregate_helpers.R")
+    assert os.path.isfile(helpers_r), helpers_r
+    r_code = """
+source("%s")
+vals <- normalize_strand(c("+", "-", ".", "x", "NA", "?", " + ", " - ",
+                           "   ", "", NA_character_))
+expected <- c("+", "-", ".", ".", ".", ".", "+", "-", ".", ".", ".")
+stopifnot(identical(vals, expected))
+stopifnot(!anyNA(vals))
+ok <- data.frame(chr = "chr1", start = 1L, end = 2L, strand = "+",
+                 gene = "G1", tool = "A,B", count = 1.5, sample = "S1")
+stopifnot(isTRUE(assert_consensus_support(ok)))
+stopifnot(isTRUE(assert_consensus_support(ok[0, , drop = FALSE])))
+expect_err <- function(expr, pattern) {
+  msg <- tryCatch({ force(expr); NULL }, error = function(e) conditionMessage(e))
+  if (is.null(msg)) stop("expected error containing: ", pattern)
+  if (!grepl(pattern, msg, fixed = TRUE)) {
+    stop("error '", msg, "' does not contain '", pattern, "'")
+  }
+  msg
+}
+expect_err(assert_consensus_support(transform(ok, tool = "A")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "A,A")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "A, A ")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(transform(ok, tool = "")),
+           "fewer than 2 distinct methods")
+expect_err(assert_consensus_support(ok[, setdiff(names(ok), "tool")]),
+           "no tool column")
+msg <- expect_err(assert_consensus_support(transform(ok, tool = "A")),
+                  "chr1:1:2:+")
+cat("HELPERS_OK\\n")
+""" % helpers_r.replace("\\", "\\\\").replace('"', '\\"')
+    with tempfile.TemporaryDirectory() as td:
+        script = os.path.join(td, "helpers_test.R")
+        write_file(script, r_code)
+        rc, out, err = run_cmd([rscript(), script])
+        assert rc == 0, out + err
+        assert "HELPERS_OK" in out, out
+
+
+def test_aggregate_common_output_ncol_guard():
+    """D3: a fake common.py emitting <4 columns must fail closed."""
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "in")
+        outdir = os.path.join(td, "out")
+        os.makedirs(outdir)
+        make_aggregate_input(indir, "S1", {
+            "circexplorer2": ["chr1\t520\t719\t+\t1"],
+            "find_circ": ["chr1\t520\t719\t+\t1"],
+        })
+        fake_common = os.path.join(td, "fake_common3.sh")
+        write_file(fake_common,
+                   "#!/usr/bin/env bash\n"
+                   "printf 'chr1\\t520\\t719\\n'\n")
+        chmod_x(fake_common)
+        stale = os.path.join(outdir, "S1.aggr.txt")
+        write_file(stale, "stale\n")
+        rc, out, err = run_cmd([
+            rscript(), AGG_BEDS_R, indir, outdir, GTF, fake_common, "S1"
+        ])
+        assert rc != 0, out + err
+        assert "common.py output has fewer than 4 columns" in err, err
+        assert not os.path.exists(stale), "stale aggregate must be removed"
 
 
 def test_env_pins_and_static_guards():
@@ -682,6 +1022,21 @@ def test_env_pins_and_static_guards():
     assert "ov <- ov[ovp_len > 0L]" in agg_text
     assert '"-t", "2", "-d", "0"' in agg_text
     assert "all.x = TRUE, all.y = FALSE" in agg_text
+    # Shared helper file is sourced and the consensus-support invariant is
+    # wired into aggregate_beds.R (unit-tested in
+    # test_aggregate_helpers_normalize_and_consensus_support).
+    helpers_path = os.path.join(REPO, "scripts", "aggregate_helpers.R")
+    assert os.path.isfile(helpers_path), helpers_path
+    with open(helpers_path) as handle:
+        helpers_text = handle.read()
+    assert "normalize_strand <- function" in helpers_text
+    assert "assert_consensus_support <- function" in helpers_text
+    assert "source(helpers_file)" in agg_text
+    assert "assert_consensus_support(rv)" in agg_text
+    assert "normalize_strand <- function" not in agg_text
+    with open(os.path.join(REPO, "rules", "aggregation.oxoflow")) as handle:
+        agg_rule_text = handle.read()
+    assert '"scripts/aggregate_helpers.R"' in agg_rule_text
     with open(AGG_DATASET_R) as handle:
         ds_text = handle.read()
     assert "four_methods" not in ds_text
@@ -706,6 +1061,21 @@ def test_env_pins_and_static_guards():
     agg_shells = extract_shells(os.path.join(REPO, "rules",
                                              "aggregation.oxoflow"))
     assert '"{config.chrom_filter}"' in agg_shells[0]
+
+    # circRNA_finder STAR parameters must match the pinned upstream
+    # runStar.pl defaults (audit finding: 100 kb intron cap, absolute
+    # mismatch count, missing two-pass mode).
+    callers_path = os.path.join(REPO, "rules", "callers.oxoflow")
+    with open(callers_path) as handle:
+        callers_text = handle.read()
+    star_shells = [s for s in shells if "--chimSegmentMin 20" in s]
+    assert len(star_shells) == 1, len(star_shells)
+    assert re.search(r"--alignIntronMax\s+1000000\b", callers_text)
+    assert not re.search(r"--alignIntronMax\s+100000\b", callers_text)
+    assert re.search(r"--outFilterMismatchNoverReadLmax\s+0\.02\b",
+                     callers_text)
+    assert "--outFilterMismatchNmax" not in callers_text
+    assert re.search(r"--twopassMode\s+Basic\b", callers_text)
 
 
 def test_aggregate_missing_gene_name_and_malformed_inputs():
@@ -780,6 +1150,11 @@ def main():
         test_aggregate_missing_gene_name_and_malformed_inputs,
         test_dataset_tool_union_zero_fill_and_stale_rerun,
         test_report_escaping_deterministic_key_and_top20,
+        test_aggregate_opposite_strand_does_not_form_consensus,
+        test_hg38_ref_fixture_uses_ucsc_zero_based_coordinates,
+        test_aggregate_unknown_strand_normalization_and_gene,
+        test_aggregate_helpers_normalize_and_consensus_support,
+        test_aggregate_common_output_ncol_guard,
         test_common_python_branches_and_multi_record_callers,
         test_env_pins_and_static_guards,
         test_script_usage_and_missing_file_branches,

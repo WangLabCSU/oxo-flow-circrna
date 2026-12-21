@@ -260,13 +260,19 @@ rm -f {output[0]}
 rm -rf results/{sample}.circRNA_finder
 mkdir -p results/{sample}.circRNA_finder
 
+# STAR parameters follow upstream circRNA_finder runStar.pl defaults:
+# --chimSegmentMin 20 --chimScoreMin 1 --alignIntronMax 1000000
+# --outFilterMismatchNoverReadLmax 0.02 --alignTranscriptsPerReadNmax 100000
+# --twopassMode Basic --outFilterMultimapNmax 2. Only the thread count is
+# exposed as a rule resource, and the intermediate BAM stays unsorted.
 STAR --readFilesIn {input[0]} {input[1]} \
     --runThreadN {threads} \
     --genomeDir {config.star_index} \
-    --chimSegmentMin 20 --chimScoreMin 1 --alignIntronMax 100000 \
+    --chimSegmentMin 20 --chimScoreMin 1 --alignIntronMax 1000000 \
     --chimOutType Junctions SeparateSAMold \
-    --outFilterMismatchNmax 4 \
+    --outFilterMismatchNoverReadLmax 0.02 \
     --alignTranscriptsPerReadNmax 100000 \
+    --twopassMode Basic \
     --outFilterMultimapNmax 2 \
     --outFileNamePrefix results/{sample}.circRNA_finder/{sample}. \
     --readFilesCommand zcat \

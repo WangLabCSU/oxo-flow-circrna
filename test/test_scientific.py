@@ -94,12 +94,14 @@ def test_common_python_distinct_methods():
     ]
     assert common.find_common_entries(same_caller, 0, 2) == []
 
-    # Two distinct callers at the same locus form a consensus.
+    # Two distinct callers at the same locus form a consensus. Legacy
+    # 4-tuples carry no strand and normalize to ".".
     distinct = [
         ("chr1", 100, 200, "toolA"),
         ("chr1", 100, 200, "toolB"),
     ]
-    assert common.find_common_entries(distinct, 0, 2) == [("chr1", 100, 200)]
+    assert common.find_common_entries(distinct, 0, 2) == [
+        ("chr1", 100, 200, ".")]
 
     # Duplicates from toolA plus one toolB still yield one locus.
     mixed = [
@@ -107,7 +109,8 @@ def test_common_python_distinct_methods():
         ("chr1", 100, 200, "toolA"),
         ("chr1", 100, 200, "toolB"),
     ]
-    assert common.find_common_entries(mixed, 0, 2) == [("chr1", 100, 200)]
+    assert common.find_common_entries(mixed, 0, 2) == [
+        ("chr1", 100, 200, ".")]
 
     # Distinct methods within the deviation window count once per method.
     dev = [
@@ -115,7 +118,69 @@ def test_common_python_distinct_methods():
         ("chr1", 100, 200, "toolA"),
         ("chr1", 101, 200, "toolB"),
     ]
-    assert common.find_common_entries(dev, 1, 2) == [("chr1", 100, 200)]
+    assert common.find_common_entries(dev, 1, 2) == [("chr1", 100, 200, ".")]
+
+    # Strand is part of the locus key: opposite-strand callers at identical
+    # coordinates never form a consensus, even within the deviation window.
+    opposite = [
+        ("chr1", 100, 200, "+", "toolA"),
+        ("chr1", 100, 200, "-", "toolB"),
+    ]
+    assert common.find_common_entries(opposite, 0, 2) == []
+    assert common.find_common_entries(opposite, 5, 2) == []
+    assert common.find_common_entries([
+        ("chr1", 100, 200, ".", "toolA"),
+        ("chr1", 100, 200, "+", "toolB"),
+    ], 0, 2) == []
+
+    # Same-strand 5-tuples form a consensus and keep the strand.
+    same_strand = [
+        ("chr1", 100, 200, "-", "toolB"),
+        ("chr1", 100, 200, "-", "toolC"),
+        ("chr1", 100, 200, "+", "toolA"),
+    ]
+    assert common.find_common_entries(same_strand, 0, 2) == [
+        ("chr1", 100, 200, "-")]
+
+    # D1 composition regression: parse_bed_entry returns a typed BedEntry
+    # that find_common_entries recognizes as strand-aware (not as a legacy
+    # (chr, start, end, method) 4-tuple). Opposite-strand parse outputs must
+    # never form a false cross-strand consensus.
+    plus = common.parse_bed_entry("chr1\t100\t200\t+\t5")
+    minus = common.parse_bed_entry("chr1\t100\t200\t-\t5")
+    assert isinstance(plus, common.BedEntry)
+    assert isinstance(minus, common.BedEntry)
+    assert plus == ("chr1", 100, 200, "+")
+    assert minus == ("chr1", 100, 200, "-")
+    assert common.find_common_entries([plus, minus], 0, 2) == []
+    assert common.find_common_entries([plus, minus], 5, 2) == []
+    # Each BedEntry is an unlabeled ("default") record: threshold 1 returns
+    # its real strand (never "."); two unlabeled records cannot make 2 methods.
+    assert common.find_common_entries([plus], 0, 1) == [
+        ("chr1", 100, 200, "+")]
+    assert common.find_common_entries([minus], 0, 1) == [
+        ("chr1", 100, 200, "-")]
+    assert common.find_common_entries([plus, plus], 0, 2) == []
+    # Legacy 3-/4-tuple compatibility is preserved (strand ".").
+    assert common.find_common_entries([
+        ("chr1", 100, 200, "toolA"),
+        ("chr1", 100, 200, "toolB"),
+    ], 0, 2) == [("chr1", 100, 200, ".")]
+    assert common.find_common_entries([
+        ("chr1", 100, 200),
+        ("chr1", 100, 200),
+    ], 0, 1) == [("chr1", 100, 200, ".")]
+    # A plain 4-tuple carrying a strand token is ambiguous with the legacy
+    # method field and is rejected instead of silently ignoring the strand.
+    for bad in [("chr1", 100, 200, "+"), ("chr1", 100, 200, "-"),
+                ("chr1", 100, 200, "."), ("chr1", 100, 200, " + ")]:
+        try:
+            common.find_common_entries([bad], 0, 1)
+        except ValueError as exc:
+            assert "ambiguous 4-item bed entry" in str(exc), exc
+        else:
+            raise AssertionError(
+                "ambiguous 4-tuple must be rejected: %r" % (bad,))
 
 
 def test_common_python_cli_labels():
@@ -137,7 +202,7 @@ def test_common_python_cli_labels():
             "toolA=" + bed_a, "toolB=" + bed_b
         ])
         assert rc == 0, err
-        assert out.strip() == "chr1\t100\t200", out
+        assert out.strip() == "chr1\t100\t200\t+", out
 
 
 def test_aggregate_same_caller_duplicates_rejected():
@@ -265,7 +330,7 @@ def test_common_python_bare_path_with_equals():
             sys.executable, COMMON_PY, "-t", "1", "-d", "0", bed
         ])
         assert rc == 0, err
-        assert out.strip() == "chr1\t100\t200", out
+        assert out.strip() == "chr1\t100\t200\t+", out
 
         # A METHOD=PATH spec whose path itself contains '=' still labels a method.
         bed_b = os.path.join(td, "other.bed")
@@ -275,7 +340,7 @@ def test_common_python_bare_path_with_equals():
             "toolA=" + bed, "toolB=" + bed_b
         ])
         assert rc == 0, err
-        assert out.strip() == "chr1\t100\t200", out
+        assert out.strip() == "chr1\t100\t200\t+", out
 
 
 def test_aggregate_paths_with_spaces():

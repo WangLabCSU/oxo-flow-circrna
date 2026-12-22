@@ -1,46 +1,65 @@
-# oxo-flow-circrna
+# oxo-flow-circrna — circRNA detection: four callers with ensemble aggregation
 
 <!-- oxo-flow-badges:start -->
 [![oxo-flow](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/oxo-flow-community/oxo-flow-community.github.io/status/badges/oxo-flow-circrna-rating.json&cacheSeconds=300)](https://oxo-flow-community.github.io/status/)
 [![live](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/oxo-flow-community/oxo-flow-community.github.io/status/badges/oxo-flow-circrna-live.json&cacheSeconds=300)](https://oxo-flow-community.github.io/status/)
 <!-- oxo-flow-badges:end -->
 
-circRNA detection pipeline built on [oxo-flow](https://github.com/Traitome/oxo-flow).
+circRNA detection pipeline built on [oxo-flow](https://github.com/Traitome/oxo-flow):
+four independent callers (CIRIquant, CIRCexplorer2, find_circ, circRNA_finder)
+with same-strand ensemble aggregation, auto-built indexes, and HTML/MultiQC reports.
 
-> ✦ Original — current evidence is in the badges above (see the
-> [site audit](https://oxo-flow-community.github.io/about/audits/circrna-2026-08/)).
-> Part of the [oxo-flow-community catalog](https://oxo-flow-community.github.io/).
+> ✦ Original workflow — part of the [oxo-flow-community catalog](https://oxo-flow-community.github.io/).
 
-## Quick Start (3 steps)
+## Quick Start (4 steps)
+
+**hg38 only:** this workflow requires an hg38 reference (`genome.fa`, `genes.gtf`,
+and `hg38_ref.txt`; see [Reference Data](#reference-data)).
 
 ```bash
-# 1. Set reference_dir in circrna.oxoflow (the only path you need to configure)
-#    reference_dir = "./reference"
+# 1. Put reference files in ./reference/ (or set reference_dir in circrna.oxoflow):
+#      reference/genome.fa        hg38 FASTA (required)
+#      reference/genes.gtf        matching GTF annotation (required)
+#      reference/hg38_ref.txt     CIRCexplorer2 UCSC genePred reference (required;
+#                                 fetch_ucsc.py hg38 > reference/hg38_ref.txt)
+#    genome.fa.fai is optional (create with `samtools faidx reference/genome.fa`).
+#    Index subdirectories (bwa/, bowtie2/, hisat2/, star/) may be absent and are
+#    auto-built on first run.
 
 # 2. Place paired FASTQ files in raw/
 #    raw/SAMPLE_01_1.fastq.gz, raw/SAMPLE_01_2.fastq.gz, ...
 
-# 3. Run — indexes and environments are auto-built on first run
+# 3. Validate and preview the plan (optional but recommended)
+oxo-flow validate circrna.oxoflow
+oxo-flow dry-run circrna.oxoflow
+
+# 4. Run — missing indexes and conda environments are auto-built on first run
 oxo-flow run circrna.oxoflow -j 16
 ```
 
-**That's it.** No manual index building. No CSV files. No setup script required.
+No CSV files and no setup script are required; samples are auto-discovered
+from `raw/`.
 
 ## Installation
 
 ### 1. Install oxo-flow
 
 Requires **oxo-flow ≥ 0.36.1** (tested with 0.36.1 and 0.37.0; the CI
-acceptance test runs both). Release binary (recommended):
+acceptance test runs both). Release binary (recommended; pinned to the
+tested v0.36.1 asset with SHA-256):
 
 ```bash
 curl -fL -o oxo-flow.tar.gz \
-  https://github.com/Traitome/oxo-flow/releases/latest/download/oxo-flow-latest-x86_64-unknown-linux-gnu.tar.gz
+  https://github.com/Traitome/oxo-flow/releases/download/v0.36.1/oxo-flow-v0.36.1-x86_64-unknown-linux-gnu.tar.gz
+echo "bd5bd067a211aea105c5c8ddb33ab4e17fa243f7a1b9669b13aed504775b158f  oxo-flow.tar.gz" | sha256sum -c -
 tar xzf oxo-flow.tar.gz
 sudo mv oxo-flow /usr/local/bin/
+oxo-flow --version   # expect 0.36.1 (0.37.0 is also tested by CI)
 ```
 
-Alternative: `conda install -c bioconda oxo-flow-cli` (may lag behind releases).
+Alternative: `conda install -c bioconda oxo-flow-cli` (may lag behind releases;
+verify `oxo-flow --version` is >= 0.36.1). Other platform binaries are on the
+[releases page](https://github.com/Traitome/oxo-flow/releases).
 
 ### 2. Get this workflow
 
@@ -49,66 +68,29 @@ git clone https://github.com/WangLabCSU/oxo-flow-circrna.git
 cd oxo-flow-circrna
 ```
 
+Run commands from the repository root: `reference_dir`, `raw/`, and
+`results/` are relative to the working directory by default.
+
 ### 3. Requirements
 
-- **Reference data** (`reference_dir`): `genome.fa`, `genes.gtf`, `hg38_ref.txt`
-  (CIRCexplorer2) plus index subdirectories `bwa/`, `bowtie2/`, `hisat2/`, `star/`
-  — see [Reference Data](#reference-data).
+- **Reference data** (`reference_dir`, **hg38 only**): required files
+  `genome.fa` (hg38 FASTA), `genes.gtf` (matching annotation), and
+  `hg38_ref.txt` (CIRCexplorer2 11-field UCSC genePred reference; fetch with
+  `fetch_ucsc.py hg38 > reference/hg38_ref.txt`). `genome.fa.fai` is optional
+  for this workflow (`samtools faidx genome.fa` if a tool or downstream
+  inspection needs it). Index subdirectories `bwa/`, `bowtie2/`, `hisat2/`,
+  `star/` may be absent and are auto-built on first run — see
+  [Reference Data](#reference-data).
 - **Reads**: paired FASTQ per sample in `raw/` (`<sample>_1.fastq.gz` /
   `<sample>_2.fastq.gz`); samples are auto-discovered.
-- **Compute**: 8 threads / 32 GB per rule at most.
-- **Tools**: conda environments in `envs/` — one per tool (tool versions pinned
-  to the versions used by the passing live run); conda or mamba builds them
-  automatically on first run; no manual tool installation.
+- **Compute**: 8 threads per rule at most; default memory is 16 GB per rule,
+  while two callers (`ciriquant` and `circrna_finder`) pin 32 GB each (see
+  [Requirements](#requirements) and Memory troubleshooting).
+- **Tools**: conda environments in `envs/` — one per tool (tool versions
+  pinned); conda or mamba builds them automatically on first run; no manual
+  tool installation.
 
-## Test
-
-```bash
-bash test/run.sh   # validate + lint + dry-run on synthetic fixtures + offline unit tests, exits 0
-```
-
-Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
-the R `data.table` package (for example the `envs/annotation.yaml` environment
-or `conda install -c conda-forge r-data.table`) for the aggregation tests.
-CI runs `test/run.sh` on oxo-flow 0.36.1 and 0.37.0. oxo-flow 0.37+ treats
-missing declared reference inputs as blocking errors during dry-run, so
-`test/run.sh` stages minimal reference placeholders (`genome.fa`, `genes.gtf`,
-`hg38_ref.txt`) from the shipped fixtures before validate/lint/dry-run/debug.
-
-The offline suite runs three files: `test_scientific.py` (existing scientific
-contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
-chromosome policy, clamped host-gene overlap, count semantics, tool provenance,
-strand-aware consensus including the opposite-strand no-consensus case and
-the typed `BedEntry` Python API composition/ambiguity guards, unknown/NA/
-whitespace strand normalization and gene annotation through
-`aggregate_beds.R`, direct helper tests for the R `normalize_strand` /
-`assert_consensus_support` invariants, a fake <4-column `common.py` guard,
-CIRCexplorer2 0-based reference fixture coordinates, report
-escaping/reproducibility, stale-output/failure behavior, env pins and
-static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
-shell expanded and executed with deterministic stubs and real `Rscript`,
-covering success, legitimate zero-result, tool-crash, missing-output and stale
-cleanup branches). The minimal-kit live run still exercises CIRIquant's
-zero-junction path; the non-empty CIRIquant junction path is executed in the
-offline branch suite with a deterministic stub writing a CIRIquant GTF and
-asserting the extracted 7-column BED.
-
-The synthetic fixtures carry one exon3->exon2 back-splice junction
-with splice motifs placed at both the exon boundaries (CIRI2's
-gtag_pem_repeat windows) and find_circ's anchor boundaries, so the
-callers have real signal. Note the scale caveat: CIRIquant's CIRI2
-statistical filters were designed for full-scale RNA-seq — on this
-minimal kit it reports zero junctions and the rule emits an empty bed
-(aggregation then relies on the other 3 methods, which do detect the
-synthetic circle). This mirrors the upstream channel semantics: a
-caller with zero calls is a completed step, not a failure.
-On the minimal kit, find_circ detects the synthetic circle while the
-other callers report zero calls, so the 2-method ensemble reports no
-consensus — the dataset matrix is written empty rather than failing.
-A crashed caller, by contrast, fails its rule: only a successful tool
-exit with zero calls produces an empty BED or zero-circRNA aggregate.
-Both behaviors exist in the scripts themselves (aggregate_beds.R /
-aggregate_dataset.R).
+See [Test](#test) for the offline acceptance suite.
 
 ## Features
 
@@ -200,34 +182,48 @@ the config/CLI value takes precedence over the environment variable. Note
 
 ## Reference Data
 
-Place your reference files in a directory with this structure:
+**This workflow assumes an hg38 reference.** Place these files in a
+directory (default `./reference/`) and set `reference_dir` in
+`circrna.oxoflow`:
+
+| Path (`reference_dir/...`) | Required? | Notes |
+|---|---|---|
+| `genome.fa` | **required** | hg38 reference FASTA. |
+| `genes.gtf` | **required** | Matching hg38 gene annotation (GENCODE recommended). |
+| `hg38_ref.txt` | **required** | CIRCexplorer2 11-field UCSC genePred reference (`fetch_ucsc.py hg38 > reference/hg38_ref.txt`). |
+| `genome.fa.fai` | optional | Not required by the workflow; create with `samtools faidx reference/genome.fa` if a tool or downstream inspection needs it. |
+| `bwa/genome.fa.{bwt,pac,ann,amb,sa}` | auto-built | Missing indexes are built on first run. |
+| `bowtie2/genome.fa.*.bt2` | auto-built | Missing indexes are built on first run. |
+| `hisat2/genome.fa.{1-8}.ht2` | auto-built | Missing indexes are built on first run. |
+| `star/` | auto-built | Missing indexes are built on first run. |
 
 ```
 reference/
-├── genome.fa              # Reference FASTA (required)
-├── genome.fa.fai          # FASTA index (samtools faidx)
-├── genes.gtf              # Gene annotation (GENCODE, required)
-├── hg38_ref.txt           # CIRCexplorer2 11-field reference (see note below; optional: fetch_ucsc.py hg38 > hg38_ref.txt)
-├── bwa/genome.fa.{bwt,pac,ann,amb,sa}
-├── bowtie2/genome.fa.{1,2,3,4,rev.1,rev.2}.bt2
-├── hisat2/genome.fa.{1-8}.ht2
-└── star/
+├── genome.fa              # hg38 FASTA (required)
+├── genome.fa.fai          # optional (samtools faidx)
+├── genes.gtf              # hg38 annotation (required)
+├── hg38_ref.txt           # CIRCexplorer2 reference (required)
+├── bwa/genome.fa.{bwt,pac,ann,amb,sa}    # auto-built if missing
+├── bowtie2/genome.fa.*.bt2               # auto-built if missing
+├── hisat2/genome.fa.{1-8}.ht2            # auto-built if missing
+└── star/                                 # auto-built if missing
 ```
-
-Set `reference_dir = "./reference"` in `circrna.oxoflow` (or point it at your own directory).
 
 **Genome-build note (hg38 hardcoded by design):** CIRCexplorer2's annotation
 step consumes `hg38_ref.txt` at the literal path `reference_dir/hg38_ref.txt`
-(11-field UCSC genePred format: `txStart`/`cdsStart`/exon starts are 0-based,
-`txEnd`/`cdsEnd`/exon ends are 0-based half-open; generated by upstream's
-`fetch_ucsc.py hg38`), and
-the per-sample CIRIquant config written by the `ciriquant` rule declares
-`name: hg38`. This port therefore assumes an hg38 reference — provide hg38
-FASTA/GTF and the `hg38_ref.txt` fetched with `fetch_ucsc.py hg38`. Other
-builds are not supported by these two callers as implemented.
+(11-field UCSC genePred format: `txStart`/`cdsStart`/exon starts are 0-based
+and `txEnd`/`cdsEnd`/exon ends are 0-based half-open; generated by upstream's
+`fetch_ucsc.py hg38` — the helper ships with
+[CIRCexplorer2](https://github.com/YangLab/CIRCexplorer2)), and the
+per-sample CIRIquant config written by the `ciriquant` rule declares
+`name: hg38`. Other genome builds are not supported by these two callers as
+implemented. The `test/fixtures/reference/` kit is a tiny synthetic fixture,
+not a usable reference.
 
-**Missing indexes are auto-built on first run** — BWA, Bowtie2, STAR, HISAT2.
-Already-built indexes are reused as-is and never rebuilt.
+**Missing indexes are auto-built on first run** — BWA, Bowtie2, STAR, HISAT2
+(with per-index environments from `envs/`). Already-built indexes are reused
+as-is and never rebuilt. Index builds can take substantial time and disk space
+(see [Requirements](#requirements)).
 
 > To skip auto-building (e.g., indexes already exist): `oxo-flow run circrna.oxoflow --skip-ref-build`
 
@@ -253,7 +249,16 @@ reference_dir = "./reference"
 # chrom_filter = "chr1,chr2,chr3,chrX,chrY"
 ```
 
-Index paths (bwa_index, bowtie2_index, star_index, hisat2_index) are auto-derived from `reference_dir` and declared as `[[references]]`: existing indexes are reused, missing ones are auto-built on first run.
+Index paths (`bwa_index`, `bowtie2_index`, `star_index`, `hisat2_index`) are auto-derived from `reference_dir` and declared as `[[references]]`: existing indexes are reused, missing ones are auto-built on first run. `reference_fasta` defaults to `{reference_dir}/genome.fa` and `gene_annotation` to `{reference_dir}/genes.gtf`; `hg38_ref.txt` is read from the literal path `{reference_dir}/hg38_ref.txt` (no config key). `samples_list` is injected from `sample_pattern` at run time.
+
+| Key / setting | Default | Unit / meaning |
+|---|---|---|
+| `reference_dir` | `./reference` | Directory containing the required hg38 reference files (`genome.fa`, `genes.gtf`, `hg38_ref.txt`) and auto-built indexes. |
+| `reference_fasta`, `gene_annotation` | `{reference_dir}/genome.fa`, `{reference_dir}/genes.gtf` | Genomic FASTA and gene annotation; override only if your files live outside `reference_dir` or use other names. |
+| `bwa_index`, `bowtie2_index`, `star_index`, `hisat2_index` | `{reference_dir}/bwa/genome.fa`, `{reference_dir}/bowtie2/genome.fa`, `{reference_dir}/star`, `{reference_dir}/hisat2/genome.fa` | Index paths/basenames used by the callers; auto-built when missing. |
+| `chrom_filter` | `""` (empty) | Comma-separated chromosome/contig allowlist for aggregation; empty retains every contig present in caller BEDs (including `chrM`, alt and scaffolds). `find_circ` still applies its upstream `!/chrM/` filter. |
+| `[defaults] threads` / `memory` | `8` / `"16G"` | Per-rule defaults. `ciriquant` and `circrna_finder` override memory to `"32G"` each; `circexplorer2`/`find_circ` use 16G; `fastp`/aggregation use 8G; `report` uses 4G; `multiqc` uses the defaults. |
+| `sample_pattern` (workflow) | `raw/{sample}_1.fastq.gz` | Sample auto-discovery pattern; matches `<sample>_1.fastq.gz` and corresponding `_2.fastq.gz` in `raw/`. |
 
 ### Input Data
 
@@ -275,14 +280,15 @@ No CSV file needed.
 
 | File | Description |
 |------|-------------|
-| `results/{sample}.CIRI.bed` | CIRIquant calls |
+| `results/{sample}.CIRI.bed` | CIRIquant/CIRI2 calls (empty file if the caller completes with zero calls) |
 | `results/{sample}.circexplorer2.bed` | CIRCexplorer2 calls |
 | `results/{sample}.find_circ.bed` | find_circ calls |
 | `results/{sample}.circRNA_finder.bed` | circRNA_finder calls |
-| `results/{sample}.aggr.txt` | Aggregated calls per sample (actual sorted caller support in `tool`; intergenic gene `.`) |
+| `results/{sample}.aggr.txt` | Aggregated calls per sample (actual sorted caller support in `tool`; intergenic gene `.`); header-only if no locus has >=2 callers |
 | `results/results_circRNA.tsv.gz` | Combined circRNAs across all samples (`tool` = sorted union of supporting callers) |
 | `results/circrna_report.html` | Deterministic HTML report (fields HTML-escaped; no wall-clock timestamp unless `CIRRNA_REPORT_TIMESTAMP` is set) |
 | `results/multiqc_report.html` | QC summary |
+| `results/{sample}.CIRI/`, `.circexplorer2/`, `.find_circ/`, `.circRNA_finder/` | Per-caller work directories with tool logs/outputs (see failing-caller troubleshooting) |
 
 ## Pipeline Architecture
 
@@ -299,10 +305,61 @@ strand-specific locus (chromosome, start, end, strand).
 
 ## Requirements
 
-- **oxo-flow** >= 0.36.1 (tested on 0.36.1 and 0.37.0)
+- **oxo-flow** >= 0.36.1 (tested on 0.36.1 and 0.37.0; CI runs both)
 - **Conda / Mamba / Micromamba** (auto-detected)
-- **Memory**: 32GB recommended (CIRIquant and circRNA_finder need 32GB each)
-- **Disk**: 50GB+ for indices, varies for outputs
+- **Reference**: hg38 only — `genome.fa`, `genes.gtf`, and `hg38_ref.txt` (required); `genome.fa.fai` optional
+- **Memory**: 16 GB default per rule; `ciriquant` and `circrna_finder` pin 32 GB each (so 32 GB max per rule; reduce with `-j 1` / rule-scoped edits if needed)
+- **Disk**: 50GB+ for genome indexes, plus space for trimmed reads, `results/` and per-sample work directories
+- **Python / R**: `python3` and `Rscript` with `r-data.table` are needed only for running the offline test suite (the pipeline itself uses the pinned conda environments)
+
+## Test
+
+```bash
+bash test/run.sh   # validate + lint + dry-run on synthetic fixtures + offline unit tests, exits 0
+```
+
+Test dependencies: `python3` for the offline unit tests, plus `Rscript` with
+the R `data.table` package (for example the `envs/annotation.yaml` environment
+or `conda install -c conda-forge r-data.table`) for the aggregation tests.
+CI runs `test/run.sh` on oxo-flow 0.36.1 and 0.37.0. oxo-flow 0.37+ treats
+missing declared reference inputs as blocking errors during dry-run, so
+`test/run.sh` stages minimal reference placeholders (`genome.fa`, `genes.gtf`,
+`hg38_ref.txt`) from the shipped fixtures before validate/lint/dry-run/debug.
+
+The offline suite runs three files: `test_scientific.py` (existing scientific
+contracts), `test_regressions.py` (numeric fixtures for intergenic retention,
+chromosome policy, clamped host-gene overlap, count semantics, tool provenance,
+strand-aware consensus including the opposite-strand no-consensus case and
+the typed `BedEntry` Python API composition/ambiguity guards, unknown/NA/
+whitespace strand normalization and gene annotation through
+`aggregate_beds.R`, direct helper tests for the R `normalize_strand` /
+`assert_consensus_support` invariants, a fake <4-column `common.py` guard,
+CIRCexplorer2 0-based reference fixture coordinates, report
+escaping/reproducibility, stale-output/failure behavior, env pins and
+static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
+shell expanded and executed with deterministic stubs and real `Rscript`,
+covering success, legitimate zero-result, tool-crash, missing-output and stale
+cleanup branches). The shipped minimal kit still exercises CIRIquant's
+zero-junction path; the non-empty CIRIquant junction path is executed in the
+offline branch suite with a deterministic stub writing a CIRIquant GTF and
+asserting the extracted 7-column BED.
+
+The synthetic fixtures carry one exon3->exon2 back-splice junction
+with splice motifs placed at both the exon boundaries (CIRI2's
+gtag_pem_repeat windows) and find_circ's anchor boundaries, so the
+callers have real signal. Note the scale caveat: CIRIquant's CIRI2
+statistical filters were designed for full-scale RNA-seq — on this
+minimal kit it reports zero junctions and the rule emits an empty bed
+(aggregation then relies on the other 3 methods, which do detect the
+synthetic circle). This mirrors the upstream channel semantics: a
+caller with zero calls is a completed step, not a failure.
+On the minimal kit, find_circ detects the synthetic circle while the
+other callers report zero calls, so the 2-method ensemble reports no
+consensus — the dataset matrix is written empty rather than failing.
+A crashed caller, by contrast, fails its rule: only a successful tool
+exit with zero calls produces an empty BED or zero-circRNA aggregate.
+Both behaviors exist in the scripts themselves (aggregate_beds.R /
+aggregate_dataset.R).
 
 ## Troubleshooting
 
@@ -317,11 +374,23 @@ Already-built indexes are tracked and never rebuilt unnecessarily.
 
 ### Memory warnings
 
-Reduce the memory in config:
+The shipped default in `circrna.oxoflow` is `[defaults] memory = "16G"`; two
+caller rules (`ciriquant` and `circrna_finder` in `rules/callers.oxoflow`)
+override it with `memory = "32G"` each. To lower those two rules, edit the
+`memory` value in their existing `[rules.resources]` sections (for example
+`memory = "24G"`) — do **not** add a second `[defaults]` table to
+`circrna.oxoflow` (duplicate TOML tables are invalid, and `[defaults]` does not
+override per-rule resources anyway). For example, in `rules/callers.oxoflow`
+inside the `ciriquant` and `circrna_finder` blocks:
+
 ```toml
-[defaults]
+[rules.resources]
+threads = 8
 memory = "24G"
 ```
+
+Only lower the limit if your host/inputs tolerate it; otherwise keep 32 GB or
+run fewer rules at once (`-j 1`).
 
 ### Conda environment errors
 
@@ -336,10 +405,23 @@ oxo-flow run circrna.oxoflow --skip-env-setup
 ### Some callers failed
 
 A caller that crashes fails its rule and is not masked as an empty BED; inspect
-the caller log under `results/{sample}.XXX/` and the rule log. A caller that
-completes legitimately with zero calls writes an empty BED and contributes no
-loci. Aggregation requires at least two distinct caller methods to support a
-same-strand locus; at least two caller BED files must be present.
+the caller work directory and its tool log. The four concrete caller
+directories are:
+
+- `results/{sample}.CIRI/` — `bwa.log`, `{sample}.ciri2.log`, `ciriquant.yml`, plus `{sample}.gtf` when CIRIquant ran
+- `results/{sample}.circexplorer2/` — `{sample}_bwa.log`, `{sample}_parse.log`, `{sample}_circ2_result*.txt`
+- `results/{sample}.find_circ/` — `{sample}.bowtie2.log`, `{sample}.bowtie2.2nd.log`, `{sample}.sites.log`
+- `results/{sample}.circRNA_finder/` — `{sample}.Log.final.out` and STAR chimeric/filtered outputs
+
+Aggregation also writes `results/{sample}_aggregate.log`; the dataset
+aggregation writes `results/dataset_aggregate.log`; the report rule writes
+`results/report.log`. The engine's per-rule execution logs are under
+`.oxo-flow/logs/` in the working directory.
+
+A caller that completes legitimately with zero calls writes an empty BED (for
+example CIRIquant on a tiny kit with no CIRI2 junctions) and contributes no
+loci; aggregation requires at least two distinct caller methods to support a
+same-strand locus, and at least two caller BED files must be present.
 
 ## Custom Indexes
 

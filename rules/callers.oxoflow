@@ -12,9 +12,8 @@ input = ["trimmed/{sample}_1.fastq.gz", "trimmed/{sample}_2.fastq.gz", "{config.
 output = ["results/{sample}.CIRI.bed"]
 depends_on = ["fastp"]
 # bounded fail-fast: CIRIquant's error path can leave orphaned
-# subprocesses hanging forever (live: 'index does not exist' left two
-# hisat2 processes parked at 0% CPU for 40+ min) — the engine kills
-# the whole process group at the limit.
+# subprocesses hanging forever — the engine kills the whole process
+# group at the limit.
 description = "CIRIquant circRNA detection"
 shell = """
 set -euo pipefail
@@ -44,10 +43,9 @@ EOF
 
 # Run CIRI2 first — the exact prediction CIRIquant runs internally.
 # When it predicts zero junctions, CIRIquant's de-novo stage would
-# build an empty index and hang forever on orphaned hisat2 processes
-# (live: 'index does not exist', two hisat2 perls parked in
-# wait_for_partner for 40+ min). Zero junctions means there is
-# nothing for CIRIquant to quantify, so the empty bed IS its result.
+# build an empty index and hang on orphaned hisat2 processes. Zero
+# junctions means there is nothing for CIRIquant to quantify, so the
+# empty BED is its result.
 bwa mem -t {threads} -T 19 {config.bwa_index} {input[0]} {input[1]} \
     > results/{sample}.CIRI/unmapped.sam 2> results/{sample}.CIRI/bwa.log
 if [ ! -s results/{sample}.CIRI/unmapped.sam ]; then
@@ -69,8 +67,8 @@ if [ ! -f results/{sample}.CIRI/{sample}.ciri ]; then
     exit 1
 fi
 # count data rows only — CIRI2's header does NOT start with '#'
-# (live: grep -vc "^#" counted the header as one junction and
-# CIRIquant ran anyway, straight back into the de-novo hang).
+# (a leading-# count would treat the header as one junction and run
+# CIRIquant despite zero predicted junctions).
 JUNCS=$(awk 'NR > 1 && NF > 0 { n++ } END { print n + 0 }' results/{sample}.CIRI/{sample}.ciri)
 RESULT_TMP=results/{sample}.CIRI/{sample}.bed.tmp
 if [ "$JUNCS" -eq 0 ]; then

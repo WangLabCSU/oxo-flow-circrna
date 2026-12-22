@@ -1,4 +1,4 @@
-# Conda-native: the pip-based spec failed on the air-gapped build host (pip unavailable).
+# Conda-native pins (no pip/container dependency).
 name: circexplorer2
 channels:
   - conda-forge

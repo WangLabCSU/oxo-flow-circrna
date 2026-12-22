@@ -77,9 +77,9 @@ Run commands from the repository root: `reference_dir`, `raw/`, and
   `genome.fa` (hg38 FASTA), `genes.gtf` (matching annotation), and
   `hg38_ref.txt` (CIRCexplorer2 11-field UCSC genePred reference; fetch with
   `fetch_ucsc.py hg38 > reference/hg38_ref.txt`). `genome.fa.fai` is optional
-  for this workflow (`samtools faidx genome.fa` if a tool or downstream
-  inspection needs it). Index subdirectories `bwa/`, `bowtie2/`, `hisat2/`,
-  `star/` may be absent and are auto-built on first run — see
+  for this workflow (`samtools faidx reference/genome.fa` if a tool or
+  downstream inspection needs it). Index subdirectories `bwa/`, `bowtie2/`,
+  `hisat2/`, `star/` may be absent and are auto-built on first run — see
   [Reference Data](#reference-data).
 - **Reads**: paired FASTQ per sample in `raw/` (`<sample>_1.fastq.gz` /
   `<sample>_2.fastq.gz`); samples are auto-discovered.
@@ -339,26 +339,27 @@ escaping/reproducibility, stale-output/failure behavior, env pins and
 static guards), and `test_branches.py` (every caller/QC/aggregation/report rule
 shell expanded and executed with deterministic stubs and real `Rscript`,
 covering success, legitimate zero-result, tool-crash, missing-output and stale
-cleanup branches). The shipped minimal kit still exercises CIRIquant's
-zero-junction path; the non-empty CIRIquant junction path is executed in the
-offline branch suite with a deterministic stub writing a CIRIquant GTF and
-asserting the extracted 7-column BED.
+cleanup branches). `test/run.sh` does not invoke `oxo-flow run` or any real
+caller binary; the shipped minimal kit is exercised end-to-end only in an
+external live run. In the offline branch suite, both CIRIquant paths are
+executed with deterministic stubs: the zero-junction path (header-only CIRI2
+output skips CIRIquant and emits an empty BED) and the non-empty junction path
+(a stub CIRIquant GTF is parsed into the asserted 7-column BED).
 
 The synthetic fixtures carry one exon3->exon2 back-splice junction
 with splice motifs placed at both the exon boundaries (CIRI2's
 gtag_pem_repeat windows) and find_circ's anchor boundaries, so the
 callers have real signal. Note the scale caveat: CIRIquant's CIRI2
-statistical filters were designed for full-scale RNA-seq — on this
-minimal kit it reports zero junctions and the rule emits an empty bed
-(aggregation then relies on the other 3 methods, which do detect the
-synthetic circle). This mirrors the upstream channel semantics: a
-caller with zero calls is a completed step, not a failure.
-On the minimal kit, find_circ detects the synthetic circle while the
-other callers report zero calls, so the 2-method ensemble reports no
-consensus — the dataset matrix is written empty rather than failing.
-A crashed caller, by contrast, fails its rule: only a successful tool
-exit with zero calls produces an empty BED or zero-circRNA aggregate.
-Both behaviors exist in the scripts themselves (aggregate_beds.R /
+statistical filters were designed for full-scale RNA-seq — in the
+external live run on this minimal kit, CIRI2 reports zero junctions and
+the rule emits an empty BED. In that live run, find_circ detects the
+synthetic circle while the other callers report zero calls, so the
+2-method ensemble reports no consensus — the dataset matrix is written
+empty rather than failing. This mirrors the upstream channel semantics:
+a caller with zero calls is a completed step, not a failure. A crashed
+caller, by contrast, fails its rule: only a successful tool exit with
+zero calls produces an empty BED or zero-circRNA aggregate. Both
+behaviors exist in the scripts themselves (aggregate_beds.R /
 aggregate_dataset.R).
 
 ## Troubleshooting
@@ -376,18 +377,55 @@ Already-built indexes are tracked and never rebuilt unnecessarily.
 
 The shipped default in `circrna.oxoflow` is `[defaults] memory = "16G"`; two
 caller rules (`ciriquant` and `circrna_finder` in `rules/callers.oxoflow`)
-override it with `memory = "32G"` each. To lower those two rules, edit the
-`memory` value in their existing `[rules.resources]` sections (for example
-`memory = "24G"`) — do **not** add a second `[defaults]` table to
-`circrna.oxoflow` (duplicate TOML tables are invalid, and `[defaults]` does not
-override per-rule resources anyway). For example, in `rules/callers.oxoflow`
-inside the `ciriquant` and `circrna_finder` blocks:
+override it with 32 GB each, but in different places. To lower either rule to
+24 GB (for example), edit the key where it is actually defined — do **not**
+add a second `[defaults]` table to `circrna.oxoflow` (duplicate TOML tables
+are invalid, and `[defaults]` does not override per-rule resources anyway).
+
+**`ciriquant`** has a `[rules.resources]` table; change `memory = "32G"` to
+`memory = "24G"` there:
 
 ```toml
+# rules/callers.oxoflow — ciriquant's existing [rules.resources] table
+[rules.resources]
+threads = 8
+memory = "24G"        # was "32G"
+time_limit = "2h"
+```
+
+**`circrna_finder`** has no `[rules.resources]` table; its `threads = 8` and
+`memory = "32G"` are rule-level keys inside its `[[rules]]` block. Edit the
+inline key directly:
+
+```toml
+# rules/callers.oxoflow — circrna_finder [[rules]] header
+depends_on = ["fastp"]
+threads = 8
+memory = "24G"        # was "32G" (rule-level key)
+description = "circRNA_finder detection with STAR"
+```
+
+Do **not** merely add a `[rules.resources]` table while leaving the inline
+`memory = "32G"` in place: the inline key takes precedence, so the new table
+is a silent no-op and dry-run still reports `memory=32G`. oxo-flow lint flags
+the inline `threads`/`memory` keys as deprecated (W025); only after deleting
+those inline keys does an added `[rules.resources]` table control the rule.
+To standardize instead, delete both inline keys (`threads = 8` and
+`memory = "32G"`) from the `circrna_finder` rule header and add this table
+before its `[rules.environment]` table:
+
+```toml
+# rules/callers.oxoflow — optional replacement for circrna_finder's inline keys
 [rules.resources]
 threads = 8
 memory = "24G"
 ```
+
+Verify the result with `oxo-flow dry-run circrna.oxoflow`: the plan entries
+for both `ciriquant` and `circrna_finder` should print `memory=24G` (and no
+`requests 32768MB` warning). `test/run.sh` executes both recipes above (and
+the inline-precedence no-op case) on temporary copies and checks the effective
+dry-run memory and lint error count.
 
 Only lower the limit if your host/inputs tolerate it; otherwise keep 32 GB or
 run fewer rules at once (`-j 1`).

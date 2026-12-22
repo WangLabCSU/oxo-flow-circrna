@@ -1120,6 +1120,67 @@ def test_aggregate_missing_gene_name_and_malformed_inputs():
         assert not os.path.exists(stale)
 
 
+def test_readme_recipe_and_test_scope_guards():
+    """Static guards for README usability fixes (memory recipe, test scope,
+    fixture detection truth, repo-root reference paths)."""
+    with open(os.path.join(REPO, "README.md")) as handle:
+        readme = handle.read()
+    with open(os.path.join(REPO, "rules", "callers.oxoflow")) as handle:
+        callers = handle.read()
+    with open(os.path.join(REPO, "test", "run.sh")) as handle:
+        run_sh = handle.read()
+
+    # Memory recipe (review finding 1): ciriquant has [rules.resources],
+    # circrna_finder has rule-level thread/memory keys. README must document
+    # each real key location and the silent no-op for an added table.
+    assert "their existing `[rules.resources]` sections" not in readme
+    mem_section = readme.split("### Memory warnings", 1)[1].split(
+        "### Conda environment errors", 1)[0]
+    assert "ciriquant" in mem_section and "circrna_finder" in mem_section
+    assert "[rules.resources]" in mem_section
+    assert "rule-level" in mem_section
+    assert "silent no-op" in mem_section
+    assert 'memory = "24G"' in mem_section
+
+    blocks = callers.split("[[rules]]")
+
+    def rule_block(name):
+        hits = [b for b in blocks if re.search(
+            r'(?m)^name = "%s"\s*$' % re.escape(name), b)]
+        assert len(hits) == 1, (name, len(hits))
+        return hits[0]
+
+    ciriquant_block = rule_block("ciriquant")
+    assert "[rules.resources]" in ciriquant_block
+    assert re.search(r'\[rules\.resources\][^\[]*?memory = "32G"',
+                     ciriquant_block, re.S)
+    finder_block = rule_block("circrna_finder")
+    assert "[rules.resources]" not in finder_block
+    assert re.search(r'(?m)^memory = "32G"\s*$', finder_block)
+    assert finder_block.index('memory = "32G"') < finder_block.index(
+        'shell = """')
+
+    # Test-scope wording (review finding 2): test/run.sh does not run the
+    # workflow/real callers; README must say the offline suite stub-executes
+    # the CIRIquant branches and that the kit is only exercised live.
+    assert "shipped minimal kit still exercises" not in readme
+    assert "does not invoke `oxo-flow run`" in readme
+    assert "zero-junction" in readme and "stub" in readme
+    assert not re.search(r'"\$OXO"\s+run\b', run_sh)
+    assert not re.search(r'\boxo-flow\s+run\b', run_sh)
+
+    # Fixture detection truth (review finding 3): only find_circ detects the
+    # synthetic circle in the live run; no contradictory "other 3 methods".
+    assert "other 3 methods, which do detect" not in readme
+    assert "aggregation then relies on the other 3 methods" not in readme
+    assert re.search(r"find_circ detects\s+the\s+synthetic circle", readme)
+    assert re.search(r"other callers report\s+zero\s+calls", readme)
+
+    # Repo-root reference path consistency (review finding 4).
+    assert "samtools faidx genome.fa" not in readme
+    assert "samtools faidx reference/genome.fa" in readme
+
+
 def test_script_usage_and_missing_file_branches():
     with tempfile.TemporaryDirectory() as td:
         for script in [AGG_BEDS_R, AGG_DATASET_R, REPORT_R]:
@@ -1157,6 +1218,7 @@ def main():
         test_aggregate_common_output_ncol_guard,
         test_common_python_branches_and_multi_record_callers,
         test_env_pins_and_static_guards,
+        test_readme_recipe_and_test_scope_guards,
         test_script_usage_and_missing_file_branches,
     ]
     for test in tests:

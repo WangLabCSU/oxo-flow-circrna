@@ -454,12 +454,24 @@ directories are:
 Aggregation also writes `results/{sample}_aggregate.log`; the dataset
 aggregation writes `results/dataset_aggregate.log`; the report rule writes
 `results/report.log`. For engine-side diagnostics in the working directory:
-the engine's own run log is `.oxo-flow/logs/oxo-flow.log` (rotated as
-`.oxo-flow/logs/oxo-flow.log.1`, `.2`, …), per-rule stderr is kept in
-`.oxo-flow/rule-logs/<rule>.stderr.tail` sidecars (written when a rule emits
-stderr), and per-rule exit/stderr-tail fields are recorded in
-`.oxo-flow/checkpoint.json` (`rule_runs`) plus the newest
-`.oxo-flow/reports/report-*.json`.
+
+- The engine's own run log is `.oxo-flow/logs/oxo-flow.log`, rotated as
+  `.oxo-flow/logs/oxo-flow.log.1`, `.2`, … after later runs.
+- `.oxo-flow/checkpoint.json` records every executed rule instance under
+  `rule_runs` with its `exit_code` and an inline `stderr_tail` (about 2 KiB;
+  when stderr is longer, the middle is elided and only the first and last
+  ~1 KiB are kept). A short warning or traceback from a crashed caller
+  normally stays under this capture, so it is found here, not in a sidecar.
+- `.oxo-flow/rule-logs/<rule-instance>.stderr.tail` sidecars hold the full
+  stderr, written only when a rule's stderr exceeds that inline capture.
+  The instance name carries the sample: with this workflow's auto-discovered
+  samples it is `<rule>_auto-discovered_<sample>`, e.g.
+  `ciriquant_auto-discovered_S1.stderr.tail`.
+
+`.oxo-flow/reports/report-*.json` is generated for successful and partial
+(`--keep-going`) runs only — an ordinary failed run writes no report — and
+it summarizes exit codes plus stderr/stdout excerpts; it carries no per-rule
+`stderr_tail` fields.
 
 A caller that completes legitimately with zero calls writes an empty BED (for
 example CIRIquant on a tiny kit with no CIRI2 junctions) and contributes no

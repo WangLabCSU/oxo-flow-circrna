@@ -1181,6 +1181,62 @@ def test_readme_recipe_and_test_scope_guards():
     assert "samtools faidx reference/genome.fa" in readme
 
 
+def test_readme_engine_diagnostics_guards():
+    """Static guard for the engine-diagnostics wording (PR #21 review r1):
+    the troubleshooting paragraph must match measured engine behavior on the
+    pinned engines 0.36.1/0.37.0 — the run log path and rotation, the
+    checkpoint.json rule_runs exit_code/stderr_tail fields, the size-
+    conditional rule-logs sidecars named per rule instance, and reports that
+    exist only for successful/partial runs and carry no stderr_tail fields."""
+    with open(os.path.join(REPO, "README.md")) as handle:
+        readme = handle.read()
+    with open(os.path.join(REPO, "circrna.oxoflow")) as handle:
+        main_wf = handle.read()
+
+    # Slice the diagnostics paragraph so guards cannot be satisfied by an
+    # unrelated mention elsewhere in the README.
+    assert "For engine-side diagnostics" in readme
+    para = readme.split("For engine-side diagnostics", 1)[1].split(
+        "A caller that completes legitimately", 1)[0]
+    flat = re.sub(r"\s+", " ", para)
+
+    # Paths must be spelled exactly (guards catch corrupted/wrong paths).
+    assert "`.oxo-flow/logs/oxo-flow.log`" in para
+    assert "`.oxo-flow/logs/oxo-flow.log.1`" in para
+    assert "`.oxo-flow/checkpoint.json`" in para
+    assert "`.oxo-flow/rule-logs/<rule-instance>.stderr.tail`" in para
+    assert "`ciriquant_auto-discovered_S1.stderr.tail`" in flat
+    assert "`.oxo-flow/reports/report-*.json`" in para
+
+    # checkpoint.json rule_runs carries exit_code and the inline stderr_tail.
+    assert "rule_runs" in para
+    assert "`exit_code`" in para
+    assert "`stderr_tail`" in para
+
+    # Sidecar truth (review r1 finding 1): sidecars are conditional on stderr
+    # exceeding the inline capture, not on a rule merely emitting stderr. A
+    # typical failing-caller stderr has no sidecar.
+    assert "written when a rule emits stderr" not in readme
+    assert "per-rule stderr is kept in" not in readme
+    assert "only when a rule's stderr exceeds" in flat
+
+    # Instance naming (review r1 finding 3): sidecars are named per rule
+    # instance, and this workflow auto-discovers samples from sample_pattern,
+    # so the measured instance name is <rule>_auto-discovered_<sample>.
+    assert "sample_pattern" in main_wf
+    assert "`<rule>_auto-discovered_<sample>`" in flat
+    assert "`<rule>.stderr.tail`" not in readme
+    assert "`<rule>_samples_<sample>`" not in readme
+
+    # Report truth (review r1 finding 2): report-*.json exists only for
+    # successful/partial (--keep-going) runs, is absent on an ordinary failed
+    # run, and carries no per-rule stderr_tail fields.
+    assert "plus the newest" not in readme
+    assert "for successful and partial (`--keep-going`) runs only" in flat
+    assert "writes no report" in flat
+    assert "no per-rule `stderr_tail`" in flat
+
+
 def test_script_usage_and_missing_file_branches():
     with tempfile.TemporaryDirectory() as td:
         for script in [AGG_BEDS_R, AGG_DATASET_R, REPORT_R]:
@@ -1219,6 +1275,7 @@ def main():
         test_common_python_branches_and_multi_record_callers,
         test_env_pins_and_static_guards,
         test_readme_recipe_and_test_scope_guards,
+        test_readme_engine_diagnostics_guards,
         test_script_usage_and_missing_file_branches,
     ]
     for test in tests:

@@ -453,8 +453,13 @@ directories are:
 
 Aggregation also writes `results/{sample}_aggregate.log`; the dataset
 aggregation writes `results/dataset_aggregate.log`; the report rule writes
-`results/report.log`. The engine's per-rule execution logs are under
-`.oxo-flow/logs/` in the working directory.
+`results/report.log`. For engine-side diagnostics in the working directory:
+the engine's own run log is `.oxo-flow/logs/oxo-flow.log` (rotated as
+`.oxo-flow/logs/oxo-flow.log.1`, `.2`, …), per-rule stderr is kept in
+`.oxo-flow/rule-logs/<rule>.stderr.tail` sidecars (written when a rule emits
+stderr), and per-rule exit/stderr-tail fields are recorded in
+`.oxo-flow/checkpoint.json` (`rule_runs`) plus the newest
+`.oxo-flow/reports/report-*.json`.
 
 A caller that completes legitimately with zero calls writes an empty BED (for
 example CIRIquant on a tiny kit with no CIRI2 junctions) and contributes no

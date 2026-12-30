@@ -1,6 +1,11 @@
 #!/usr/bin/env Rscript
 # Generate HTML report for circRNA analysis
-# Usage: Rscript generate_report.R <input_dir> <output_file>
+# Usage: Rscript generate_report.R <input_dir> <output_file> [sample_list]
+#
+# sample_list optionally names the complete sample set (comma-separated or a
+# one-column TSV path, matching aggregate_dataset.R); samples with no calls
+# are zero-filled in the report averages. Samples are always also discovered
+# from the <sample>.aggr.txt filenames, including header-only zero-call files.
 #
 # Reproducibility: no wall-clock timestamp is embedded by default (set
 # CIRRNA_REPORT_TIMESTAMP to include one). All text fields are HTML-escaped.
@@ -8,13 +13,35 @@
 library(data.table)
 
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) < 2) stop("Usage: Rscript generate_report.R <input_dir> <output_file>")
+if (length(args) < 2) {
+    stop("Usage: Rscript generate_report.R <input_dir> <output_file> [sample_list]")
+}
 
 InDir <- args[1]
 OutFile <- args[2]
+SampleListArg <- if (length(args) >= 3) args[3] else ""
 
 aggr_files <- list.files(InDir, pattern = "aggr\\.txt$", full.names = TRUE)
 if (length(aggr_files) == 0) stop("No aggregation files found")
+file_samples <- sub("\\.aggr\\.txt$", "", basename(aggr_files))
+if (any(!nzchar(file_samples))) {
+    stop("Cannot derive a sample name from aggregation filename(s)")
+}
+
+parse_sample_list <- function(x) {
+    x <- trimws(as.character(x))
+    if (!nzchar(x)) return(character(0))
+    out <- if (grepl(",", x, fixed = TRUE)) {
+        trimws(strsplit(x, ",", fixed = TRUE)[[1]])
+    } else if (file.exists(x) && !dir.exists(x)) {
+        trimws(as.character(fread(x, header = FALSE, sep = "\t")[[1]]))
+    } else {
+        x
+    }
+    out <- out[!is.na(out) & nzchar(out)]
+    unique(out)
+}
+configured_samples <- parse_sample_list(SampleListArg)
 
 # A stale report must not survive a failed rerun.
 unlink(OutFile)
@@ -41,7 +68,7 @@ required <- c("chr", "start", "end", "strand", "gene",
 # A legitimate zero-consensus sample has a header-only aggregate file
 # (written by aggregate_beds.R). Treat that as empty; fail on missing or
 # malformed files rather than silently rendering them as zero circRNAs.
-read_aggr <- function(f) {
+read_aggr <- function(f, sample_id) {
     d <- tryCatch(
         fread(f, sep = "\t"),
         error = function(e) stop("Failed to read aggregation file ", f,
@@ -59,13 +86,47 @@ read_aggr <- function(f) {
     if (any(is.na(d$tool) | !nzchar(trimws(as.character(d$tool))))) {
         stop("Aggregation file has records without tool support: ", f)
     }
+    row_samples <- trimws(as.character(d$sample))
+    if (any(is.na(row_samples) | row_samples != sample_id)) {
+        stop("Aggregation file ", f, " sample column does not match filename ",
+             "sample '", sample_id, "'")
+    }
+    counts <- suppressWarnings(as.numeric(d$count))
+    if (any(is.na(counts))) {
+        stop("Aggregation file has non-numeric count values: ", f)
+    }
+    d[, count := counts]
     d
 }
-data <- rbindlist(lapply(aggr_files, read_aggr), use.names = TRUE, fill = TRUE)
-samples <- unique(data$sample)
-
-n_circrna <- nrow(data)
+data <- rbindlist(Map(read_aggr, aggr_files, file_samples),
+                  use.names = TRUE, fill = TRUE)
+# Every aggregate file represents a sample, including header-only zero-call
+# files, and configured samples may add zero-call columns even if their file
+# is absent. Count/denominators use this full sample universe.
+samples <- unique(c(configured_samples, file_samples))
 n_samples <- length(samples)
+if (n_samples == 0) stop("No samples found in aggregation inputs")
+
+if (nrow(data) > 0) {
+    data[, id := paste(gene, strand, chr, start, end, sep = ":")]
+    n_circrna <- uniqueN(data$id)
+    # One row per stable locus key, matching aggregate_dataset.R. Counts are
+    # averaged across ALL samples (absent loci and zero-call samples count as
+    # zero), and caller support is the sorted union across samples.
+    top <- data[, .(
+        sum_count = sum(as.numeric(count), na.rm = FALSE),
+        tool = paste(sort(unique(unlist(lapply(tool, split_tools))),
+                          method = "radix"), collapse = ",")
+    ), by = .(id, gene, chr, start, end, strand)]
+    top[, avg := sum_count / n_samples]
+    ord <- order(-top$avg, top$gene, top$chr, top$start, top$end,
+                 top$strand, top$id, na.last = TRUE, method = "radix")
+    top <- top[ord]
+    top <- top[seq_len(min(20, nrow(top)))]
+} else {
+    n_circrna <- 0L
+    top <- NULL
+}
 methods_used <- unique(unlist(lapply(data$tool, split_tools)))
 methods_used <- if (length(methods_used) > 0) {
     sort(methods_used, method = "radix")
@@ -118,20 +179,7 @@ tr:hover { background: #f8f9fa; }
 <tr><th>Gene</th><th>Chr</th><th>Start</th><th>End</th><th>Strand</th><th>Avg Count</th><th>Methods</th></tr>
 ')
 
-if (nrow(data) > 0) {
-  data[, id := paste(gene, strand, chr, start, end, sep = ":")]
-  # Stable locus key: id plus the display fields. Rows from different samples
-  # for the same locus merge into one summary row (avg count, union of caller
-  # methods); distinct loci sharing a gene name stay separate via coordinates.
-  top <- data[, .(
-      avg = mean(as.numeric(count), na.rm = FALSE),
-      tool = paste(sort(unique(unlist(lapply(tool, split_tools))),
-                           method = "radix"), collapse = ",")
-  ), by = .(id, gene, chr, start, end, strand)]
-  ord <- order(-top$avg, top$gene, top$chr, top$start, top$end,
-               top$strand, top$id, na.last = TRUE, method = "radix")
-  top <- top[ord]
-  top <- top[seq_len(min(20, nrow(top)))]
+if (!is.null(top) && nrow(top) > 0) {
   for (i in seq_len(nrow(top))) {
     html <- paste0(html, "<tr><td>", html_escape(top$gene[i]), "</td><td>",
                    html_escape(top$chr[i]), "</td><td>",

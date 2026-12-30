@@ -494,6 +494,12 @@ def test_report_escaping_deterministic_key_and_top20():
             "\t".join(AGGR_HEADER) + "\n" +
             "chr1\t100\t200\t+\tG1\tCIRI,find_circ\t3\tS2\n"
         )
+        # Header-only zero-consensus sample must still count as a sample and
+        # enter the per-locus average denominator as zero.
+        write_file(
+            os.path.join(indir, "S3.aggr.txt"),
+            "\t".join(AGGR_HEADER) + "\n"
+        )
         out1 = os.path.join(td, "r1.html")
         out2 = os.path.join(td, "r2.html")
         rc, out, err = run_cmd([rscript(), REPORT_R, indir, out1])
@@ -511,8 +517,13 @@ def test_report_escaping_deterministic_key_and_top20():
         assert "&lt;script&gt;alert(&quot;x&quot;)&amp;&#39;" in html1
         assert "a&amp;b" in html1 and "c&lt;d" in html1
         assert html1.count("<td>chr1</td><td>100</td><td>200</td>") == 1
-        assert "<td>2.0</td><td>CIRI,circexplorer2,find_circ</td>" in html1
+        # (1 + 3 + 0 zero-call sample) / 3 samples = 1.3.
+        assert "<td>1.3</td><td>CIRI,circexplorer2,find_circ</td>" in html1
         assert "<td>G1</td><td>chr1</td><td>500</td><td>600</td>" in html1
+        # 4 distinct loci across 5 sample-locus rows (S1's 4 + S2's overlap).
+        assert "<h3>3</h3><p>Samples</p>" in html1
+        assert "<h3>4</h3><p>Total circRNAs</p>" in html1
+        assert "<h3>5</h3><p>Methods</p>" in html1
         # Unique Genes excludes the intergenic "." placeholder (G1 + XSS gene).
         assert "<h3>2</h3><p>Unique Genes</p>" in html1
 
@@ -557,6 +568,45 @@ def test_report_escaping_deterministic_key_and_top20():
         write_file(stale, "old report\n")
         rc, out, err = run_cmd([rscript(), REPORT_R, bad_dir, stale])
         assert rc != 0 and "unexpected columns" in err, out + err
+        assert not os.path.exists(stale)
+
+
+def test_report_zero_call_samples_and_configured_sample_list():
+    """Zero-call report must count every sample and never crash or mislabel."""
+    with tempfile.TemporaryDirectory() as td:
+        indir = os.path.join(td, "results")
+        os.makedirs(indir)
+        header = "\t".join(AGGR_HEADER) + "\n"
+        write_file(os.path.join(indir, "S1.aggr.txt"), header)
+        write_file(os.path.join(indir, "S2.aggr.txt"), header)
+        # S3 is configured but has no aggregate file yet; it must count as a
+        # zero-call sample in the report universe.
+        out = os.path.join(td, "zero.html")
+        rc, stdout, err = run_cmd([
+            rscript(), REPORT_R, indir, out, "S1,S2,S3"
+        ])
+        assert rc == 0, stdout + err
+        with open(out) as handle:
+            html = handle.read()
+        assert "<h3>3</h3><p>Samples</p>" in html
+        assert "<h3>0</h3><p>Total circRNAs</p>" in html
+        assert "<h3>0</h3><p>Unique Genes</p>" in html
+        assert "<h3>0</h3><p>Methods</p>" in html
+        assert html.count("<tr><td>") == 0
+
+        # A file whose sample column disagrees with its filename fails closed
+        # and removes a stale report.
+        bad = os.path.join(td, "bad")
+        os.makedirs(bad)
+        write_file(
+            os.path.join(bad, "S1.aggr.txt"),
+            header +
+            "chr1\t100\t200\t+\tG1\tCIRI,find_circ\t2\tS2\n"
+        )
+        stale = os.path.join(td, "stale.html")
+        write_file(stale, "old report\n")
+        rc, stdout, err = run_cmd([rscript(), REPORT_R, bad, stale])
+        assert rc != 0 and "does not match filename" in err, stdout + err
         assert not os.path.exists(stale)
 
 
@@ -1267,6 +1317,7 @@ def main():
         test_aggregate_missing_gene_name_and_malformed_inputs,
         test_dataset_tool_union_zero_fill_and_stale_rerun,
         test_report_escaping_deterministic_key_and_top20,
+        test_report_zero_call_samples_and_configured_sample_list,
         test_aggregate_opposite_strand_does_not_form_consensus,
         test_hg38_ref_fixture_uses_ucsc_zero_based_coordinates,
         test_aggregate_unknown_strand_normalization_and_gene,

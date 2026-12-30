@@ -170,7 +170,11 @@ actual supporting callers (e.g. `circexplorer2,find_circ`), never a fixed
 placeholder. In `results_circRNA.tsv.gz`, `tool` is the sorted union of callers
 supporting that locus in any sample. The HTML report groups rows by stable
 locus key (`gene:strand:chr:start:end`), averages counts across samples, and
-unions the caller support list for each locus.
+unions the caller support list for each locus. Zero-consensus samples
+(header-only aggregate files, plus any sample in `{config.samples_list}` with
+no aggregate file) still count in `Samples` and enter the `Avg Count`
+denominator as zero; `Total circRNAs` counts distinct locus keys across all
+samples (not sample-by-locus rows).
 
 **Chromosome policy**: aggregation applies **no hard-coded chromosome filter**
 by default — every contig present in the caller BEDs (including `chrM`, alt and

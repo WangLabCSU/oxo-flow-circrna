@@ -726,7 +726,10 @@ def test_aggregation_and_report_rule_shells():
         assert os.path.getsize(
             os.path.join(results, "dataset_aggregate.log")) > 0
 
-        rep_repl = {"{output[0]}": "results/circrna_report.html"}
+        rep_repl = {
+            "{output[0]}": "results/circrna_report.html",
+            "{config.samples_list}": "SAMPLE01,SAMPLE02",
+        }
         rep_out = os.path.join(results, "circrna_report.html")
         write_file(rep_out, "stale\n")
         rc, out, err = run_shell(REPORT[0], rep_repl, td, real_env)
@@ -734,6 +737,11 @@ def test_aggregation_and_report_rule_shells():
         with open(rep_out) as handle:
             html = handle.read()
         assert "<td>G1</td><td>chr1</td><td>520</td><td>719</td>" in html
+        # SAMPLE02 is header-only zero-call: both samples count, and the
+        # SAMPLE01 loci (counts 1, 3, 5) average to 0.5, 1.5, 2.5.
+        assert "<h3>2</h3><p>Samples</p>" in html
+        assert "<h3>3</h3><p>Total circRNAs</p>" in html
+        assert "<td>0.5</td>" in html and "<td>2.5</td>" in html
         assert "Report generated" not in html
         assert os.path.getsize(os.path.join(results, "report.log")) > 0
 

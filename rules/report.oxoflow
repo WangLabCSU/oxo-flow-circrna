@@ -17,7 +17,7 @@ shell = """
 set -euo pipefail
 mkdir -p results
 rm -f {output[0]} results/report.log
-Rscript scripts/generate_report.R results {output[0]} 2>&1 | tee results/report.log
+Rscript scripts/generate_report.R results {output[0]} "{config.samples_list}" 2>&1 | tee results/report.log
 if [ ! -s {output[0]} ]; then
     echo "ERROR: generate_report.R did not produce expected output: {output[0]}" >&2
     exit 1
